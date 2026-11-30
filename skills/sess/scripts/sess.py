@@ -176,7 +176,13 @@ def stop_process(rec, force=False):
         r = subprocess.run(["claude", "stop", rec["jobId"]], capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"claude stop {rec['jobId']} failed: {r.stderr.strip()}")
-        return "background job stopped"
+        # drop the old job from agent view: `claude attach <job>` would resume the UNSTRIPPED original.
+        # The transcript stays on disk (claude --resume still finds it).
+        for _ in range(10):
+            if subprocess.run(["claude", "rm", rec["jobId"]], capture_output=True, text=True).returncode == 0:
+                return f"background job {rec['jobId']} stopped and removed from agent view"
+            time.sleep(1)
+        return f"background job {rec['jobId']} stopped (still listed in agent view: claude rm {rec['jobId']})"
     os.kill(pid, signal.SIGTERM)
     for _ in range(20):
         time.sleep(0.5)
@@ -337,7 +343,11 @@ def finish_park(sid, path, rec, facts, name, agent, notes, st, force=False):
             f.write(f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: claude -r {fork}\n\n{notes}\n")
         l["card"] = card
     save_state(st)
-    print(f"  {stopped}; parked.\n  resume: cd {cwd} && claude -r {fork}")
+    bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
+    l["background"] = bg
+    save_state(st)
+    how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
+    print(f"  {stopped}; parked.\n  resume: cd {cwd} && {how}")
 
 
 # ---------- the rest ----------
@@ -383,8 +393,9 @@ def cmd_ls(args):
         info = ""
         if p:
             f = ka.scan_transcript(p, live[sid]["_proc_start"] if sid in live else 0, tail_bytes=4_000_000)
+            # warm only if THIS process sent the request (a resumed fork carries the original's old timestamps)
             cache = ("warm %dm left" % max(0, 60 - f["age_min"])) if (sid in live and f["age_min"] is not None
-                                                                      and f["age_min"] < 60) else "cold"
+                                                                      and f["fresh"] and f["age_min"] < 60) else "cold"
             info = f"{f['ctx'] // 1000:>4}k  {cache}"
         mark = {"active": "🟢", "parked": "⏸ ", "done": "✅"}.get(state, "  ")
         print(f"{mark} {state:7s} {status:9s} {info:18s} {name[:40]:40s} {sid[:8]}  {cwd.replace(os.path.expanduser('~'), '~')}")
