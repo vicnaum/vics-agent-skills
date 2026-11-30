@@ -8,7 +8,11 @@ Run: python3 -m unittest discover -s skills/agent-chat/tests -v
 import time
 import unittest
 
+import json
+import os
+
 from test_background_sessions import BackgroundCase
+from test_terminal_ownership import TID
 
 # real Claude Code 2.1 screens (trimmed): idle prompt + '· 1 shell' footer
 IDLE_BG_SHELL = '''  Either way, the timings stand: about 6:00 for 58 g, ±3 s per gram.
@@ -70,10 +74,39 @@ class ClassifyTest(FalseBusyCase):
         self.assertEqual(self.state('')[0], 'busy')                  # no screen at all
         self.assertEqual(self.state(IDLE_BG_SHELL.replace('❯', '>'))[0], 'busy')
 
-    def test_background_session_is_never_reclassified(self):
-        self.record(status='shell')   # kind bg: no screen to look at
-        r = self.shell(self.peer(IDLE_BG_SHELL) + 'agent_state peer\n')
-        self.assertEqual(r.stdout.split('\t')[0], 'busy')
+    def transcript(self, *recs):
+        d = self.home/'.claude/projects/-tmp-x-y'
+        d.mkdir(parents=True, exist_ok=True)
+        (d/f'{TID}.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in recs))
+
+    def bg_state(self, status='shell'):
+        self.record(status=status)   # kind bg: no screen, the transcript decides
+        ka = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'keepalive.py')
+        r = self.shell(self.peer(IDLE_BG_SHELL) + f"KEEPALIVE_PY='{ka}'\nagent_state peer\n")
+        return r.stdout.split('\t')
+
+    def test_background_session_without_transcript_stays_busy(self):
+        self.assertEqual(self.bg_state()[0], 'busy')
+
+    def test_background_session_with_ended_turn_and_shell_is_idle(self):
+        self.transcript({'type': 'user', 'message': {'role': 'user', 'content': 'arm the watchdog'}},
+                        {'type': 'assistant', 'message': {'model': 'claude-opus-5-5', 'stop_reason': 'tool_use',
+                                                          'content': []}},
+                        {'type': 'user', 'message': {'role': 'user', 'content': [
+                            {'type': 'tool_result', 'tool_use_id': 't', 'content': 'running in background'}]}},
+                        {'type': 'assistant', 'message': {'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                                          'content': [{'type': 'text', 'text': 'armed'}]}},
+                        {'type': 'user', 'isMeta': True, 'message': {'role': 'user', 'content': '<hook context>'}})
+        st, why = self.bg_state()
+        self.assertEqual(st, 'idle')
+        self.assertTrue(why.startswith('bg shell'), why)
+        self.assertEqual(self.bg_state(status='busy')[0], 'busy')   # "busy" is never reclassified
+
+    def test_background_session_mid_turn_stays_busy(self):
+        self.transcript({'type': 'user', 'message': {'role': 'user', 'content': 'run tests'}},
+                        {'type': 'assistant', 'message': {'model': 'claude-opus-5-5', 'stop_reason': 'tool_use',
+                                                          'content': []}})
+        self.assertEqual(self.bg_state()[0], 'busy')
 
 
 class WatchTest(FalseBusyCase):

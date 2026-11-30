@@ -511,6 +511,38 @@ def scan_transcript(path, proc_start, tail_bytes=None):
                 unacked=not acked, last_dispatch=last_dispatch)
 
 
+def turn_ended(path, tail_bytes=2_000_000):
+    """True when the main thread's last turn has finished: its newest record is an assistant message that
+    stopped for good (end_turn / stop_sequence / max_tokens) with no user prompt or tool result after it.
+    A background session whose record says "shell" while this holds is idle at its prompt with a
+    background shell running (it has no screen to tell that from a foreground command)."""
+    last = None   # "ended" | "open"
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size > tail_bytes:
+            f.seek(size - tail_bytes)
+            f.readline()
+        for raw in f:
+            if b'"assistant"' not in raw and b'"user"' not in raw:
+                continue
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if r.get("isSidechain") or r.get("type") not in ("user", "assistant"):
+                continue
+            if r["type"] == "user":
+                if r.get("isMeta") and not r.get("turnOrigin"):
+                    continue  # hook context / caveats don't start or continue a turn
+                last = "open"
+                continue
+            msg = r.get("message") or {}
+            if msg.get("model") == "<synthetic>":
+                continue
+            last = "ended" if msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens") else "open"
+    return last == "ended"
+
+
 def agent_name(sid):
     for f in glob.glob(os.path.join(BASE, "registry", "*.json")):
         r = read_json(f, {})
@@ -641,6 +673,8 @@ def evaluate(r, holds, holders=1, full=False):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "turn-ended":   # used by agent-chat for background sessions
+        sys.exit(0 if os.path.exists(sys.argv[2]) and turn_ended(sys.argv[2]) else 1)
     if len(sys.argv) > 1 and sys.argv[1] in ("hold", "release", "holds"):
         return cmd_hold(sys.argv[1:])
     if len(sys.argv) > 1 and sys.argv[1] in ("install", "uninstall"):

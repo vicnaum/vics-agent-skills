@@ -1364,11 +1364,21 @@ screen_bg_shell_idle() {
 
 # cc_bg_shell_idle <name> <record> -> why, when a Claude Code session whose own
 # record says busy/shell is really idle at its prompt with background shells
-# running (the record keeps saying "shell" for as long as one runs). Needs a
-# pane to look at; a background session (no screen) is never reclassified.
+# running (the record keeps saying "shell" for as long as one runs). A pane is
+# read for its prompt + '· N shells' footer. A background session has no screen:
+# there, only status "shell" (never "busy") with a transcript whose last turn
+# has ENDED (final assistant reply, nothing after it) counts as idle.
+KEEPALIVE_PY="$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/keepalive.py"
 cc_bg_shell_idle() {
-  local term tb ta scr shells
-  cc_is_bg "$2" && return 1
+  local term tb ta scr shells tr
+  if cc_is_bg "$2"; then
+    [ "$(cc_field "$2" 5)" = shell ] || return 1
+    tr=$(ls "$CC_HOME"/projects/*/"$(cc_field "$2" 2)".jsonl 2>/dev/null | head -n1)
+    [ -n "$tr" ] && [ -f "$KEEPALIVE_PY" ] || return 1
+    python3 "$KEEPALIVE_PY" turn-ended "$tr" 2>/dev/null || return 1
+    printf 'claude reports "shell", but its last turn has ended (background session: a background shell runs)\n'
+    return 0
+  fi
   term=$(resolve_term "$1" 2>/dev/null) || return 1
   read -r tb ta <<< "$term"
   { [ -n "$ta" ] && [ "$tb" != bg ]; } || return 1
