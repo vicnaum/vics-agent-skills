@@ -144,6 +144,39 @@ The safeguard that matters: if a turn is interrupted (Escape) or the CLI crashes
 
 `unlocated` means there is no terminal to check or type into: the agent registered outside iTerm/tmux, or it is a Codex agent whose pane couldn't be identified (Codex section). Its mail still arrives through hooks at its next turn boundary; `send` says so instead of typing anywhere. agent-chat never guesses a terminal — a wrong guess would type one agent's wake-up into another agent's prompt.
 
+## Prompt-cache keep-alive (keepalive)
+
+A Claude Code session's main conversation is cached for 1 hour. If an idle session is woken after that (a background agent/command finishing, a peer's DM), Claude Code re-writes the WHOLE context at 2× the input price: ~$5–7 for a 700–900k session (~0.2% of a weekly Max quota). `agent-chat keepalive` runs as a launchd job every 5 min (`agent-chat keepalive install` / `uninstall`). It sends a one-word "keep-alive" turn through the session's inbox socket when all of these hold:
+- the session is live and idle (or `shell`: idle with a background shell running)
+- its last API request was 45–56 min ago
+- its context is ≥ 50k tokens
+- a wake is due:
+  - a background shell runs
+  - or a background agent/command launched by that process has no completion yet
+  - or it sent or received a DM within 12 h (fleets coordinate by DM)
+
+That turn only reads the cache (~$0.15 at 760k on Opus 5.5) and resets the timer.
+
+- **The window is timed from when the last request was SENT.** That's the record that triggered it, which is when the cache clock starts, not when the reply arrived.
+- **Each ping names what the session is waiting on**, such as `Bash "build trainer 8"` or `agent-chat with edeon-claude2`. The session replies `ok`, or `KEEPALIVE: stop` if that's no longer true.
+- **After `CHECK_AFTER_H` (10 h) of waiting, it sends one CHECK instead.** The session looks at the work (tools allowed) and ends with `KEEPALIVE: <N>h` to keep waiting, e.g. a long planned run or Victor's reply in the morning. Otherwise it ends with `KEEPALIVE: stop`.
+- **No answer means no more pings** until the session does real work again.
+- **Idle sessions with nothing pending are left alone** unless `IDLE_CAP_H` is set in `~/.claude/agent-chat/keepalive.json`.
+- **Never pings** busy/waiting sessions, stripped (cold) sessions, or anything past 56 min, since that would pay the re-write it tries to avoid.
+
+- **Victor's override:** `agent-chat keepalive hold <agent-name|session title|session-id> [hours]` keeps a session warm until he's back, overriding pending, answers and caps. `release <...>` ends it; `holds` lists them.
+- **Safety guards, from three Codex review rounds:** it never pings when any of these hold:
+  - the send time isn't proven by Claude Code's `api-request` record
+  - the last request came from an earlier process (restart, in-place strip)
+  - a newer request is in flight
+  - a slash command (`/model`, `/effort`, …) ran since the last request
+  - two processes hold the session
+  - the last ping went unanswered
+
+  It re-checks everything at the moment of sending and reserves the ping first, so a session gets at most one ping per request.
+
+`agent-chat keepalive --dry-run` shows the decision for every live session (`--any-age` ignores the time window). Log: `~/.claude/agent-chat/keepalive.log`. Pause: `touch ~/.claude/agent-chat/keepalive.off`. Measured ping: reply "ok", 4 output tokens, no tools, ~600 tokens written. Sessions need `"crossSessionInbound": "accept"` (or a prompting permission mode) to receive it.
+
 ## Remote control (screen + type + key)
 
 Beyond chat, an agent (or the user via CLI) can observe and drive a peer's Claude Code TUI. `screen <name>` returns the peer's visible terminal — spinner, running tool, context gauge, or a stuck permission prompt/menu that the session JSONL can't show — so check the screen first when a peer seems wedged. Then act: `key <name> escape` interrupts whatever it's doing mid-turn; `type <name> "/compact"` + `key <name> enter` runs a remote slash command; `key <name> down down enter` navigates a menu. `type` never submits by itself; `nudge` = type + Enter. Use `key escape` sparingly — it aborts the peer's in-flight work exactly like pressing Escape locally.

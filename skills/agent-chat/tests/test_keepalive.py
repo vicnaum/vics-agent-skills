@@ -1,0 +1,337 @@
+"""keepalive: the pure decision (ping / check / skip) and the transcript scan, on record shapes copied from real
+Claude Code 2.1.332 transcripts (api-request send times, structured toolUseResult launches, peer prompts with
+isMeta + turnOrigin, attachment notifications). Hermetic: temp files only; nothing is sent to any session.
+
+Run: python3 -m unittest discover -s skills/agent-chat/tests -v
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import keepalive as ka  # noqa: E402
+
+CFG = dict(ka.CFG, IDLE_CAP_H=0, CHECK_AFTER_H=10)
+
+
+def d(**kw):
+    base = dict(status="idle", age_min=50, ctx=500_000, stripped=False, pending={"work"}, idle_h=1.0, cfg=CFG)
+    base.update(kw)
+    return ka.decide(**base)
+
+
+class Decide(unittest.TestCase):
+    def test_pings_pending_in_window(self):
+        self.assertEqual(d(), ("ping", "work"))
+
+    def test_never_busy_or_waiting(self):
+        self.assertEqual(d(status="busy")[0], "skip")
+        self.assertEqual(d(status="waiting")[0], "skip")
+
+    def test_shell_status_counts_as_idle(self):
+        self.assertEqual(d(status="shell")[0], "ping")
+
+    def test_window_edges(self):
+        self.assertEqual(d(age_min=30)[0], "skip")
+        self.assertEqual(d(age_min=58)[0], "skip")
+        self.assertEqual(d(age_min=45)[0], "ping")
+        self.assertEqual(d(age_min=56)[0], "ping")
+
+    def test_stripped_small_or_stale_process(self):
+        self.assertEqual(d(stripped=True)[0], "skip")
+        self.assertEqual(d(ctx=20_000)[0], "skip")
+        self.assertEqual(d(fresh=False)[0], "skip")                      # restart / in-place strip
+        self.assertEqual(d(fresh=False, hold=time.time() + 3600)[0], "skip")
+
+    def test_round2_guards(self):
+        self.assertEqual(d(exact=False)[0], "skip")          # send time not proven by an api-request record
+        self.assertEqual(d(in_flight=True)[0], "skip")       # a newer request is already out
+        self.assertEqual(d(cmd_after=True)[0], "skip")       # /model etc. after the last request
+        self.assertEqual(d(unacked=True)[0], "skip")         # last ping got no answer
+        self.assertEqual(d(holders=2)[0], "skip")            # two live processes claim the session
+
+    def test_nothing_pending(self):
+        self.assertEqual(d(pending=set())[0], "skip")
+        self.assertEqual(d(pending=set(), cfg=dict(CFG, IDLE_CAP_H=6))[0], "ping")
+        self.assertEqual(d(pending=set(), idle_h=7, cfg=dict(CFG, IDLE_CAP_H=6))[0], "skip")
+
+    def test_check_after_long_wait_then_stop(self):
+        self.assertEqual(d(idle_h=9.9)[0], "ping")
+        self.assertEqual(d(idle_h=10.5)[0], "check")
+        self.assertEqual(d(idle_h=10.5, checked=True)[0], "skip")
+        self.assertEqual(d(pending={"coordination"}, idle_h=11)[0], "check")
+
+    def test_victors_hold_overrides(self):
+        now = time.time()
+        self.assertEqual(d(pending=set(), hold=now + 3600, now=now)[0], "ping")
+        self.assertEqual(d(reply="stop", hold=now + 3600, now=now)[0], "ping")
+        self.assertEqual(d(idle_h=30, checked=True, hold=now + 3600, now=now)[0], "ping")
+        self.assertEqual(d(pending=set(), hold=now - 1, now=now)[0], "skip")
+        self.assertEqual(d(age_min=70, hold=now + 3600, now=now)[0], "skip")
+
+    def test_session_answers(self):
+        now = time.time()
+        self.assertEqual(d(reply="stop")[0], "skip")
+        self.assertEqual(d(idle_h=14, checked=True, reply=now + 3600, now=now)[0], "ping")
+        self.assertEqual(d(idle_h=14, checked=True, reply=now - 60, now=now)[0], "skip")
+        self.assertEqual(d(pending=set(), reply=now + 3600, now=now)[0], "ping")
+
+
+# ---------- realistic record builders ----------
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def api_req(t, rid):
+    return {"type": "api-request", "id": rid, "timestamp": iso(t), "querySource": "repl_main_thread"}
+
+
+def asst(t, ctx=400_000, ref=None, text=None, **extra):
+    content = [{"type": "text", "text": text}] if text else []
+    r = {"type": "assistant", "timestamp": iso(t), "requestRef": ref, "message": {
+        "id": f"m{t}", "model": "claude-opus-5-5", "content": content,
+        "usage": {"input_tokens": 2, "cache_read_input_tokens": ctx - 2, "cache_creation_input_tokens": 0}}}
+    r.update(extra)
+    return r
+
+
+def user(t, text):
+    return {"type": "user", "timestamp": iso(t), "message": {"role": "user", "content": text}}
+
+
+def peer(t, text):  # how inbox messages (keep-alive pings, agent-chat DMs) are recorded
+    return {"type": "user", "timestamp": iso(t), "isMeta": True, "turnOrigin": "peer", "promptSource": "system",
+            "message": {"role": "user", "content": "Another Claude session sent a message:\n" + text}}
+
+
+def meta(t, text):
+    return {"type": "user", "timestamp": iso(t), "isMeta": True, "message": {"role": "user", "content": text}}
+
+
+def call(t, tid, name, desc):
+    return {"type": "assistant", "timestamp": iso(t), "message": {"id": f"c{tid}", "model": "claude-opus-5-5",
+            "content": [{"type": "tool_use", "id": tid, "name": name, "input": {"description": desc}}]}}
+
+
+def result(t, tid, text, tur=None):
+    r = {"type": "user", "timestamp": iso(t), "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": text}]}}
+    if tur is not None:
+        r["toolUseResult"] = tur
+    return r
+
+
+def notif_attachment(t, ids, status="completed"):
+    tags = "".join(f"<task-id>{i}</task-id>" for i in ids)
+    return {"type": "attachment", "timestamp": iso(t),
+            "attachment": {"type": "queued_command", "prompt": f"<task-notification>\n{tags}\n<status>{status}</status>"}}
+
+
+class Scan(unittest.TestCase):
+    def write(self, recs):
+        f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        for r in recs:
+            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def scan(self, recs, proc_start=0, **kw):
+        return ka.scan_transcript(self.write(recs), proc_start, **kw)
+
+    def test_send_time_from_api_request(self):
+        now = time.time()
+        # prompt 58 min ago, a late attachment, request sent 55 min ago, long generation answered 47 min ago
+        f = self.scan([user(now - 58 * 60, "long task"), meta(now - 30 * 60, "<late hook context>"),
+                       api_req(now - 55 * 60, "r1"), asst(now - 47 * 60, ref="r1")])
+        self.assertAlmostEqual(f["age_min"], 55, delta=0.5)
+
+    def test_send_time_fallback_overstates(self):
+        now = time.time()
+        # no api-request record: the newest earlier user record bounds the send from below (age >= truth)
+        f = self.scan([user(now - 58 * 60, "go"), asst(now - 47 * 60, ref="missing")])
+        self.assertAlmostEqual(f["age_min"], 58, delta=0.5)
+        self.assertFalse(f["exact"])                        # and decide() refuses to ping on it
+
+    def test_in_flight_and_slash_command(self):
+        now = time.time()
+        base = [user(now - 50 * 60, "go"), api_req(now - 50 * 60, "r1"), asst(now - 49 * 60, ref="r1")]
+        f = self.scan(base + [api_req(now - 60, "r2")])     # dispatched, no response yet
+        self.assertTrue(f["in_flight"])
+        f = self.scan(base + [user(now - 120, "<command-name>/model</command-name>\n<command-args>opus</command-args>")])
+        self.assertTrue(f["cmd_after"])
+        self.assertFalse(self.scan(base)["cmd_after"] or self.scan(base)["in_flight"])
+
+    def test_in_flight_by_id_and_command_cleared_only_by_later_dispatch(self):
+        now = time.time()
+        base = [user(now - 50 * 60, "go"), api_req(now - 50 * 60, "r1")]
+        # a second dispatch only 0.5 s later, no response yet: still in flight
+        f = self.scan(base + [asst(now - 49 * 60, ref="r1"), api_req(now - 50 * 60 + 0.5, "r2")])
+        self.assertTrue(f["in_flight"])
+        # /model after r1 was dispatched; a late block of the OLD request r1 must not clear it
+        f = self.scan(base + [user(now - 49.5 * 60, "<command-name>/model</command-name>"),
+                              asst(now - 49 * 60, ref="r1")])
+        self.assertTrue(f["cmd_after"])
+        f = self.scan(base + [user(now - 49.5 * 60, "<command-name>/model</command-name>"),
+                              api_req(now - 48 * 60, "r3"), asst(now - 47 * 60, ref="r3")])
+        self.assertFalse(f["cmd_after"])
+
+    def test_completion_queued_before_revival_does_not_retire_it(self):
+        now = time.time()
+        old = "<task-notification>\n<task-id>a2</task-id>\n<status>completed</status>\n<result>r1</result>"
+        recs = [call(now - 9000, "t1", "Agent", "audit"),
+                result(now - 8990, "t1", "launched", {"agentId": "a2", "status": "async_launched"}),
+                {"type": "queue-operation", "timestamp": iso(now - 8000), "operation": "enqueue", "content": old},
+                call(now - 7000, "t2", "SendMessage", "more"),
+                result(now - 6990, "t2", "Resuming agent a2", {"resumedAgentId": "a2"}),
+                # first DELIVERY of the old completion happens only after the revival
+                {"type": "attachment", "timestamp": iso(now - 6800), "attachment": {"type": "queued", "prompt": old}},
+                api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")]
+        self.assertEqual(set(self.scan(recs)["pending_tasks"]), {"a2"})
+
+    def test_unanswered_ping_beats_extension(self):
+        self.assertEqual(d(unacked=True, reply=time.time() + 3600)[0], "skip")
+
+    def test_unanswered_ping(self):
+        now = time.time()
+        base = [user(now - 3 * 3600, "real"), api_req(now - 3 * 3600, "r0"), asst(now - 3 * 3600 + 60, ref="r0"),
+                peer(now - 3600, f"{ka.MARKER} ping"), api_req(now - 3600, "r1")]
+        self.assertTrue(self.scan(base + [asst(now - 3550, ref="r1", text="Sure, I'll keep waiting.")])["unacked"])
+        self.assertFalse(self.scan(base + [asst(now - 3550, ref="r1", text="ok")])["unacked"])
+
+    def test_notification_repeated_as_attachment_applies_once(self):
+        now = time.time()
+        old = ("<task-notification>\n<task-id>a2</task-id>\n<status>completed</status>\n"
+               "<result>first \"report\"</result>")
+        new = old.replace("first", "second")
+        recs = [call(now - 9000, "t1", "Agent", "audit"),
+                result(now - 8990, "t1", "launched", {"agentId": "a2", "status": "async_launched"}),
+                peer(now - 8000, old),                                            # first completion
+                call(now - 7000, "t2", "SendMessage", "more"),
+                result(now - 6990, "t2", "Resuming agent a2", {"resumedAgentId": "a2"}),
+                {"type": "queue-operation", "timestamp": iso(now - 6900), "operation": "remove", "content": old},
+                {"type": "attachment", "timestamp": iso(now - 6800), "attachment": {"type": "queued", "prompt": old}},
+                api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")]
+        self.assertEqual(set(self.scan(recs)["pending_tasks"]), {"a2"})           # still running after revival
+        f = self.scan(recs + [peer(now - 2000, new)])                            # its NEW completion
+        self.assertEqual(f["pending_tasks"], {})
+
+    def test_launches_completions_revival_stop(self):
+        now = time.time()
+        f = self.scan([
+            user(now - 7200, "go"),
+            call(now - 7150, "t1", "Bash", "build trainer 8"),
+            result(now - 7100, "t1", "Command running in background with ID: b1", {"backgroundTaskId": "b1"}),
+            call(now - 7050, "t2", "Agent", "Audit UI"),
+            result(now - 7000, "t2", "Async agent launched", {"agentId": "a2", "status": "async_launched"}),
+            call(now - 6990, "t3", "Monitor", "watch log"),
+            result(now - 6980, "t3", "Monitor started", {"taskId": "m3", "timeoutMs": 1800000, "persistent": False}),
+            call(now - 6970, "t4", "Workflow", "review"),
+            result(now - 6960, "t4", "launched", {"taskId": "w4", "status": "async_launched", "runId": "wf_x"}),
+            call(now - 6950, "t5", "Bash", "timed out, auto-backgrounded"),
+            result(now - 6940, "t5", "...", {"backgroundTaskId": "b5", "timedOutAfterMs": 120000}),
+            notif_attachment(now - 6000, ["b1", "a2"]),
+            peer(now - 5950, "<task-notification><task-id>m3</task-id><summary>Monitor event: x</summary>"
+                             "<event>line</event>"),                        # progress, not terminal
+            call(now - 5900, "t6", "TaskStop", "stop"),
+            result(now - 5890, "t6", "Successfully stopped task: b5", {"task_id": "b5", "message": "Successfully stopped task: b5"}),
+            call(now - 5800, "t7", "SendMessage", "follow-up"),
+            result(now - 5790, "t7", "Resuming agent a2", {"resumedAgentId": "a2", "success": True}),
+            api_req(now - 3010, "r1"), asst(now - 3000, ref="r1"),
+        ])
+        self.assertEqual(set(f["pending_tasks"]), {"a2", "m3", "w4"})
+        self.assertEqual(f["pending_tasks"]["w4"], 'Workflow "review"')
+
+    def test_quoted_launches_and_notifications_are_ignored(self):
+        now = time.time()
+        f = self.scan([
+            call(now - 4000, "f1", "Bash", "grep transcripts"),
+            result(now - 3990, "f1", "Command running in background with ID: bX\nagentId: aY\n"
+                                     "<task-notification><task-id>b1</task-id><status>completed</status>",
+                   {"stdout": "...", "interrupted": False}),           # foreground: no backgroundTaskId
+            call(now - 3980, "f2", "Bash", "real bg"),
+            result(now - 3970, "f2", "Command running in background with ID: b1", {"backgroundTaskId": "b1"}),
+            call(now - 3960, "f3", "Bash", "print a fake completion"),
+            result(now - 3950, "f3", "<task-notification><task-id>b1</task-id><status>completed</status>",
+                   {"stdout": "..."}),
+            api_req(now - 3010, "r1"), asst(now - 3000, ref="r1"),
+        ])
+        self.assertEqual(set(f["pending_tasks"]), {"b1"})
+
+    def test_launches_before_process_start_ignored(self):
+        now = time.time()
+        f = self.scan([call(now - 9010, "t", "Bash", "old"),
+                       result(now - 9000, "t", "bg", {"backgroundTaskId": "bOLD"}),
+                       api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")], proc_start=now - 5000)
+        self.assertEqual(f["pending_tasks"], {})
+        self.assertTrue(f["fresh"])
+
+    def test_not_fresh_after_restart(self):
+        now = time.time()
+        f = self.scan([api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")], proc_start=now - 600)
+        self.assertFalse(f["fresh"])
+
+    def test_peer_ping_turns_do_not_reset_idle_time(self):
+        now = time.time()
+        f = self.scan([user(now - 4 * 3600, "real work"), asst(now - 4 * 3600 + 60),
+                       peer(now - 3600, ka.MARKER + " keep-alive"), meta(now - 3599, "<hook context>"),
+                       api_req(now - 3598, "r9"), asst(now - 3540, ref="r9", text="ok")])
+        self.assertAlmostEqual(f["idle_h"], 4, delta=0.1)
+        self.assertIsNone(f["reply"])
+        self.assertFalse(f["checked"])
+
+    def test_check_extension_survives_later_ok(self):
+        now = time.time()
+        f = self.scan([user(now - 12 * 3600, "real work"), asst(now - 12 * 3600 + 60),
+                       peer(now - 7200, f"{ka.MARKER} {ka.CHECK_TAG} you have been idle"),
+                       asst(now - 7100, text="Still building.\nKEEPALIVE: 6h"),
+                       peer(now - 3600, f"{ka.MARKER} keep-alive"), asst(now - 3550, text="ok")])
+        self.assertTrue(f["checked"])
+        self.assertAlmostEqual(f["reply"], now - 7100 + 6 * 3600, delta=5)
+
+    def test_stop_answer_and_quoted_directive(self):
+        now = time.time()
+        base = [user(now - 3 * 3600, "real"), asst(now - 3 * 3600 + 60), peer(now - 3600, f"{ka.MARKER} ping")]
+        self.assertEqual(self.scan(base + [asst(now - 3550, text="It finished.\nKEEPALIVE: stop")])["reply"], "stop")
+        quoted = self.scan(base + [asst(now - 3550, text="I could say KEEPALIVE: stop but work is running. ok")])
+        self.assertIsNone(quoted["reply"])
+
+    def test_real_activity_clears_old_answers(self):
+        now = time.time()
+        f = self.scan([peer(now - 5 * 3600, f"{ka.MARKER} ping"), asst(now - 5 * 3600 + 30, text="KEEPALIVE: stop"),
+                       peer(now - 3600, "<task-notification><task-id>x</task-id><status>completed</status>"),
+                       asst(now - 3500)])
+        self.assertIsNone(f["reply"])
+        self.assertAlmostEqual(f["idle_h"], 3500 / 3600, delta=0.05)
+
+    def test_stripped_last_record(self):
+        now = time.time()
+        self.assertTrue(self.scan([asst(now - 3000, strippedBy={"tool": "session-stripper"})])["stripped"])
+
+    def test_advisor_iterations_use_last_executor_context(self):
+        now = time.time()
+        r = asst(now - 3000)
+        r["message"]["usage"] = {"input_tokens": 4, "cache_read_input_tokens": 900_000,
+                                 "cache_creation_input_tokens": 0, "iterations": [
+                                     {"type": "message", "input_tokens": 2, "cache_read_input_tokens": 449_000,
+                                      "cache_creation_input_tokens": 1000},
+                                     {"type": "advisor_message", "input_tokens": 450_000},
+                                     {"type": "message", "input_tokens": 2, "cache_read_input_tokens": 450_000,
+                                      "cache_creation_input_tokens": 500}]}
+        self.assertEqual(self.scan([r])["ctx"], 450_502)
+
+    def test_tail_prepass_marks_partial(self):
+        now = time.time()
+        recs = [user(now - 9000, "x" * 5000)] * 50 + [api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")]
+        f = self.scan(recs, tail_bytes=10_000)
+        self.assertTrue(f["partial"])
+        self.assertAlmostEqual(f["age_min"], 50, delta=0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
