@@ -545,6 +545,11 @@ def cmd_verify(args):
 
 def cmd_chain(args):
     """Active-chain positions, with dialogue and origin metadata for external consumers."""
+    if args.tool_output_min_chars is not None:
+        from lib.persist_tools import tool_outputs
+        results = tool_outputs(args.session, args.tool_output_min_chars)
+        print(f"Large inline tool results: {len(results)}")
+        return {"tool_results": results}
     from lib.chain import load_session, walk_active_chain
     rows = []
     keys = ("type", "origin", "turnOrigin", "promptSource", "isSidechain", "isMeta", "isCompactSummary")
@@ -698,7 +703,7 @@ def cmd_persist_range(args):
     _prepare_target(args, f"persist-range --from {args.from_pos} --to {args.to_pos} "
                        f"--kinds {','.join(kinds)} --min-chars {args.min_chars} "
                        f"--keep-recent {args.keep_recent}")
-    persist_range(
+    stats = persist_range(
         args.session,
         from_pos=args.from_pos or 0,
         to_pos=args.to_pos,
@@ -706,8 +711,12 @@ def cmd_persist_range(args):
         min_chars=args.min_chars or 0,
         keep_recent=args.keep_recent or 0,
         summaries_file=args.summaries_file,
+        only_summarized_tools=args.only_summarized_tools,
         dry_run=args.dry_run, no_backup=args.no_backup,
     )
+    if args.only_summarized_tools:
+        _reset_usage_after_strip(args.session, args.dry_run, calibration=getattr(args, "_calibration", None))
+    return stats
 
 
 def cmd_migrate_persisted(args):
@@ -908,6 +917,8 @@ def main():
     p_verify.set_defaults(func=cmd_verify)
 
     p_chain = subparsers.add_parser("chain", help="Show the active chain (use --json for dialogue records)")
+    p_chain.add_argument("--tool-output-min-chars", type=int, default=None,
+                         help="Return inline text tool results of at least N chars instead of dialogue")
     p_chain.add_argument("session", help="Path to session JSONL file")
     p_chain.set_defaults(func=cmd_chain)
 
@@ -1049,6 +1060,8 @@ def main():
                                   help="Skip the last N qualifying blocks (preserve tail)")
     p_persist_range.add_argument("--summaries-file", type=str, default=None,
                                   help="JSON file mapping pos:N / toolu_X / msg:UUID → summary")
+    p_persist_range.add_argument("--only-summarized-tools", action="store_true",
+                                  help="Persist only mapped tool IDs, with a session-scoped sidecar")
     add_fork_args(p_persist_range)
     p_persist_range.set_defaults(func=cmd_persist_range)
 
@@ -1123,7 +1136,7 @@ def main():
                            help="Print only the path (for $(...) capture)")
     p_current.set_defaults(func=cmd_current)
 
-    for command in (p_strip_all, p_compact_range, p_reset_usage, p_apply, p_verify, p_chain):
+    for command in (p_strip_all, p_compact_range, p_persist_range, p_reset_usage, p_apply, p_verify, p_chain):
         command.add_argument("--json", dest="json_output", action="store_true", help="Print one JSON result")
 
     args = parser.parse_args()

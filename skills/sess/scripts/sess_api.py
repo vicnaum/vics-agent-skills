@@ -5,6 +5,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -133,12 +134,16 @@ def strip_all(path, *, dry_run=False):
     if dry_run:
         if type(data.get("tokens_saved")) is not int:
             raise RuntimeError("stripper estimate returned no token savings")
-    else:
-        fork, filename = data.get("fork"), data.get("path")
-        if (not isinstance(fork, str) or not SESSION_ID.fullmatch(fork) or not isinstance(filename, str)
-                or Path(filename).resolve() != Path(path).expanduser().with_name(fork + ".jsonl").resolve()
-                or fork == Path(path).stem or not Path(filename).is_file()):
-            raise RuntimeError("stripper did not return a valid new fork")
+        return data
+    return _checked_fork(path, data)
+
+
+def _checked_fork(path, data):
+    fork, filename = data.get("fork"), data.get("path")
+    if (not isinstance(fork, str) or not SESSION_ID.fullmatch(fork) or not isinstance(filename, str)
+            or Path(filename).resolve() != Path(path).expanduser().with_name(fork + ".jsonl").resolve()
+            or fork == Path(path).stem or not Path(filename).is_file()):
+        raise RuntimeError("stripper did not return a valid new fork")
     return data
 
 
@@ -147,6 +152,22 @@ def chain_of(path):
     if not isinstance(data.get("chain"), list):
         raise RuntimeError("stripper returned no active chain")
     return data["chain"]
+
+
+def tool_outputs(path, min_chars):
+    data = _stripper("chain", path, "--tool-output-min-chars", str(min_chars))
+    if not isinstance(data.get("tool_results"), list):
+        raise RuntimeError("stripper returned no tool results list")
+    return data["tool_results"]
+
+
+def persist_tool_summaries(path, summaries):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as file:
+        json.dump(summaries, file, ensure_ascii=False)
+        file.flush()
+        data = _stripper("persist-range", path, "--kinds", "tool", "--only-summarized-tools",
+                         "--summaries-file", file.name, "--new-fork", timeout=900)
+    return _checked_fork(path, data)
 
 
 def collapse(path, end, summary=None):

@@ -11,6 +11,7 @@ sess (`~/github/sess`) is a local web app at **http://127.0.0.1:8787**. It runs 
 - **Message box:** his messages reach you as normal typed prompts. For Claude that is the session's terminal input; for Codex, a turn on your thread.
 - **Dialogs as cards:** permission prompts, `AskUserQuestion` and plan approval (`ExitPlanMode`) show up as buttons. Codex command and patch approvals do too. Whoever answers first wins, the terminal or sess. So keep using these dialogs normally when you need a decision.
 - **Waking:** a closed session wakes when he writes to it. sess resumes it as a background job.
+- **Slim:** Victor can open **Slim…** on an idle or closed Claude session and continue in a smaller fork without sending a prompt. Smart uses Haiku to summarize large inline text tool results and saves each full result beside the fork.
 
 ## Spawning other agents: no windows
 

@@ -1,10 +1,12 @@
 """Persist and summarize tool results from Claude Code JSONL sessions."""
 
 import json
+import re
 from pathlib import Path
 
 from .chain import (
     build_uuid_index,
+    compact_relink,
     estimate_tokens,
     load_session,
     resolve_range,
@@ -14,7 +16,7 @@ from .chain import (
     wrapped_thinking_text,
 )
 from .image_tokens import content_image_stats, tier_for_model
-from .persist_layout import persist_dir as _new_persist_dir, to_marker_path
+from .persist_layout import persist_dir as _new_persist_dir, session_id_of, to_marker_path
 
 # Preview length for the new persist marker shape (matches persist_text/message).
 _THINKING_PREVIEW_CHARS = 1024
@@ -116,6 +118,47 @@ def _content_to_text(content):
                     parts.append(json.dumps(item, ensure_ascii=False, indent=2))
         return "\n".join(parts)
     return str(content)
+
+
+def _restored_tool_records(objects, chain):
+    """Include parallel assistant blocks and results Claude restores off the parent chain."""
+    def message_id(obj):
+        return (obj.get("message") or {}).get("id")
+
+    chain_ids = {obj["uuid"] for obj in chain}
+    groups = {message_id(obj) for obj in chain if obj.get("type") == "assistant"} - {None}
+    dropped = compact_relink(objects)["dropped"]
+    records = [obj for obj in objects if obj.get("uuid") not in dropped and not obj.get("isSidechain")]
+    assistants = {obj["uuid"] for obj in records if obj.get("type") == "assistant" and obj.get("uuid")
+                  and (obj["uuid"] in chain_ids or message_id(obj) in groups)}
+    return [obj for obj in records if obj.get("uuid") in chain_ids or obj.get("uuid") in assistants
+            or (obj.get("type") == "user" and obj.get("parentUuid") in assistants)]
+
+
+def tool_outputs(session_path, min_chars):
+    """List large inline text results, keyed by their matching tool call ID."""
+    objects = load_session(session_path)
+    records = _restored_tool_records(objects, walk_active_chain(objects))
+    names = _build_tool_use_id_to_name(records)
+    outputs = {}
+    for obj in records:
+        content = _get_content(obj)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tid, data = block.get("tool_use_id"), block.get("content")
+            if tid not in names:
+                continue
+            if isinstance(data, list):
+                if not all(isinstance(item, dict) and item.get("type") == "text" for item in data):
+                    continue
+                data = _content_to_text(data)
+            if (isinstance(data, str) and len(data) >= min_chars
+                    and not data.startswith(("<persisted-output>", "Output too large"))):
+                outputs[tid] = {"id": tid, "tool": names[tid], "text": data}
+    return list(outputs.values())
 
 
 def show_tool(session_path, tool_use_id=None, chain_pos=None, context_lines=2):
@@ -408,7 +451,7 @@ def persist_tool_result(session_path, tool_use_id, summary=None, dry_run=False, 
 
 def persist_tools_bulk(session_path, dry_run=False, no_backup=False,
                        from_pos=None, to_pos=None, tool_names=None,
-                       keep_recent=3, summary_map=None):
+                       keep_recent=3, summary_map=None, only_summarized=False):
     """Bulk persist tool results to files with optional summaries.
 
     Returns stats dict.
@@ -423,19 +466,18 @@ def persist_tools_bulk(session_path, dry_run=False, no_backup=False,
                 "est_tokens_saved": 0, "persisted_tools": []}
 
     start, end = resolve_range(chain, from_pos, to_pos)
-    target_uuids = {chain[i]["uuid"] for i in range(start, end + 1)}
     tier = tier_for_model(session_model(chain))
 
     tool_id_to_name = _build_tool_use_id_to_name(objects)
     tool_name_set = set(tool_names) if tool_names else None
     summary_map = summary_map or {}
 
-    # Collect all tool_result blocks in the target range, with their chain position
+    # Smart mode includes parallel tool results that Claude restores on resume.
+    records = chain[start:end + 1]
+    if only_summarized:
+        records = _restored_tool_records(objects, records)
     results = []
-    for pos in range(start, end + 1):
-        obj = chain[pos]
-        if obj.get("uuid") not in target_uuids:
-            continue
+    for obj in records:
         content = _get_content(obj)
         if not isinstance(content, list):
             continue
@@ -450,19 +492,23 @@ def persist_tools_bulk(session_path, dry_run=False, no_backup=False,
                 continue
 
             results.append({
-                "pos": pos,
                 "block": block,
                 "tool_use_id": tid,
                 "tool_name": tname,
             })
 
     # Exclude the last keep_recent results
-    if keep_recent and keep_recent > 0 and len(results) > keep_recent:
-        eligible = results[:-keep_recent]
-    else:
-        eligible = []
-
-    persist_dir = _get_persist_dir(session_path)
+    eligible = results[:max(0, len(results) - keep_recent)] if keep_recent > 0 else results
+    if only_summarized:
+        eligible = [item for item in eligible if item["tool_use_id"] in summary_map]
+        ids = [item["tool_use_id"] for item in eligible]
+        if (len(ids) != len(summary_map) or set(ids) != summary_map.keys()
+                or any(not re.fullmatch(r"[A-Za-z0-9_-]+", tid) for tid in ids)):
+            raise ValueError("tool summaries do not match unique tool results in the active chain")
+    path = Path(session_path).expanduser().absolute()
+    persist_dir = path.parent / session_id_of(path) / "tool-results" if only_summarized else path.parent / ".tool-results"
+    if eligible and not dry_run:
+        persist_dir.mkdir(parents=True, exist_ok=True)
 
     stats = {
         "persisted_count": 0,
@@ -482,17 +528,15 @@ def persist_tools_bulk(session_path, dry_run=False, no_backup=False,
         content = block.get("content")
 
         # Skip already persisted
-        if isinstance(content, str) and "<persisted-output>" in content:
+        if isinstance(content, str) and content.startswith("<persisted-output>"):
             stats["skipped_count"] += 1
             continue
 
         original_chars = _content_char_count(content)
 
         # Determine persist path
-        if isinstance(content, list):
-            persist_path = persist_dir / f"{tid}.json"
-        else:
-            persist_path = persist_dir / f"{tid}.txt"
+        suffix = ".json" if isinstance(content, list) else ".txt"
+        persist_path = persist_dir / (tid + suffix)
 
         # Build replacement
         summary = summary_map.get(tid)

@@ -11,6 +11,8 @@ where kinds is a sequence drawn from {"tool", "thinking", "text", "image",
 from __future__ import annotations
 
 import json
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -116,6 +118,65 @@ class TestPersistRangeSummariesFile(unittest.TestCase):
         summaries = {f["summary"] for *_, f in markers if f.get("summary")}
         self.assertIn("first long reply", summaries)
         self.assertIn("second long reply", summaries)
+
+
+class TestToolSummaries(unittest.TestCase):
+    def test_only_summarized_tools_keep_full_output_in_session_sidecar(self):
+        from lib.chain import load_session
+
+        calls = [{"type": "tool_use", "id": tid, "name": "Bash", "input": {}}
+                 for tid in ("toolu_large", "toolu_small")]
+        results = [{"type": "tool_result", "tool_use_id": tid, "content": output}
+                   for tid, output in (("toolu_large", _long()), ("toolu_small", "short"))]
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = build_session([("user", "go"), ("assistant", calls), ("user", results),
+                                     ("assistant", "done")])
+            target = Path(tmp) / path.name
+            path.replace(target)
+            original = target.read_bytes()
+            summaries = Path(tmp) / "summaries.json"
+            summaries.write_text(json.dumps({"toolu_large": "individual summary"}))
+            cli = Path(__file__).resolve().parents[1] / "scripts" / "stripper.py"
+            command = [sys.executable, str(cli), "persist-range", str(target), "--kinds", "tool",
+                       "--summaries-file", str(summaries), "--only-summarized-tools", "--new-fork", "--json"]
+            output = subprocess.run(command, capture_output=True, text=True, check=True)
+            stats = json.loads(output.stdout)
+            self.assertEqual(target.read_bytes(), original)
+            fork = Path(stats["path"])
+            self.assertNotEqual(fork, target)
+            self.assertEqual(stats["tool"]["persisted_count"], 1)
+            self.assertEqual(stats["tool"]["persisted_tools"][0]["tool_use_id"], "toolu_large")
+            blocks = load_session(fork)[2]["message"]["content"]
+            marker = blocks[0]["content"]
+            self.assertIn("individual summary", marker)
+            saved = marker.split("Full output saved to: ", 1)[1].splitlines()[0]
+            self.assertEqual(Path(saved).read_text(), _long())
+            self.assertEqual(Path(saved).parent.name, "tool-results")
+            self.assertEqual(blocks[1]["content"], "short")
+            assert_chain_valid(fork)
+
+    def test_selects_parallel_results_claude_restores_on_resume(self):
+        from lib.chain import load_session, save_session
+        from lib.persist_tools import tool_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = build_session([
+                ("user", "go"),
+                ("assistant", [{"type": "tool_use", "id": "toolu_first", "name": "Bash", "input": {}}]),
+                ("assistant", [{"type": "tool_use", "id": "toolu_second", "name": "Bash", "input": {}}]),
+                ("user", [{"type": "tool_result", "tool_use_id": "toolu_first", "content": _long()}]),
+                ("user", [{"type": "tool_result", "tool_use_id": "toolu_second", "content": _long()}]),
+                ("assistant", "done"),
+            ])
+            target = Path(tmp) / path.name
+            path.replace(target)
+            rows = load_session(target)
+            rows[1]["message"]["id"] = rows[2]["message"]["id"] = "msg_parallel"
+            rows[3]["parentUuid"] = rows[1]["uuid"]
+            rows[4]["parentUuid"] = rows[2]["uuid"]
+            save_session(target, rows, create_backup=False)
+            self.assertEqual({row["id"] for row in tool_outputs(target, 1000)},
+                             {"toolu_first", "toolu_second"})
 
 
 if __name__ == "__main__":

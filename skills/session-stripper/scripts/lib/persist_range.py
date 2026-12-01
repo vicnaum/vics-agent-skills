@@ -43,6 +43,7 @@ def persist_range(session_path, *, from_pos: int = 0,
                   min_chars: int = 0,
                   keep_recent: int = 0,
                   summaries_file=None,
+                  only_summarized_tools: bool = False,
                   dry_run: bool = False, no_backup: bool = False):
     """Dispatch persist operations across a range.
 
@@ -54,6 +55,9 @@ def persist_range(session_path, *, from_pos: int = 0,
         raise ValueError(f"unknown kinds: {invalid} (known: {KNOWN_DISPATCH_KINDS})")
 
     summaries = _load_summaries(summaries_file)
+    if only_summarized_tools and (kinds != ("tool",) or not summaries
+                                  or not all(isinstance(s, str) and s.strip() for s in summaries.values())):
+        raise ValueError("only-summarized-tools requires tool-only persistence and a nonempty tool summary map")
 
     # Compute resolved range once (some downstream calls accept it).
     objects = load_session(session_path)
@@ -99,6 +103,8 @@ def persist_range(session_path, *, from_pos: int = 0,
                 session_path,
                 from_pos=start, to_pos=end,
                 keep_recent=keep_recent,
+                summary_map=summaries,
+                only_summarized=only_summarized_tools,
                 dry_run=dry_run, no_backup=no_backup,
             )
             total_chars_saved += (stats or {}).get("chars_saved", 0)
