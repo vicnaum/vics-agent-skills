@@ -93,15 +93,15 @@ const toB64 = (blob) => new Promise((res, rej) => {
   fr.readAsDataURL(blob);
 });
 const CONV = '<conversation-uuid>';
-const bundle = {};
+const bundle = [];
 for (const f of window.__files) {
   const meta = await fetch('/backend-api/conversation/' + CONV + '/attachment/' + f.id + '/download',
     {headers: {Authorization: 'Bearer ' + window.__tok}}).then(r => r.json());
   const blob = await fetch(meta.download_url, {headers: {Authorization: 'Bearer ' + window.__tok}}).then(r => r.blob());
-  bundle[f.name || f.id] = await toB64(blob);
+  bundle.push({id: f.id, name: f.name || meta.file_name || f.id, data: await toB64(blob)});
 }
 window.__payload = JSON.stringify(bundle);
-'bundled ' + Object.keys(bundle).length + ' files, ' + window.__payload.length + ' chars';
+'bundled ' + bundle.length + ' files, ' + window.__payload.length + ' chars';
 ```
 
 Then reuse the same copy button (it copies `window.__payload`), click, and unpack:
@@ -109,6 +109,8 @@ Then reuse the same copy button (it copies `window.__payload`), click, and unpac
 ```bash
 python3 <skill-dir>/scripts/unpack_clipboard.py chat-exports/<uuid>/files/
 ```
+
+Attachments sharing a name (pasted screenshots are often all `image.png`) are saved as `image.png`, `image (2).png`, … and `files/_index.json` records file id → local name, which the converter uses for links.
 
 On the manual console path, zip the bundle client-side instead (JSZip from CDN, one `<a download>` click for the whole zip — sidesteps the multi-download block; see the sibling `claude-desktop-chat-export` skill for the JSZip snippet).
 
