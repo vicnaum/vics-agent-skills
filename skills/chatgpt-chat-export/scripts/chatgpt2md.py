@@ -38,6 +38,11 @@ def clean(text):
     return text.strip()
 
 
+def link_target(path):
+    """Escape the characters that end or break a Markdown link target."""
+    return re.sub(r'[\s()<>%#?]', lambda m: f'%{ord(m.group()):02X}', path, flags=re.ASCII)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument('json_path', type=Path)
@@ -71,6 +76,18 @@ def main():
 
     rel_files = files_dir.name  # link prefix relative to the .md
 
+    # file id -> local name, written by unpack_clipboard.py; without it, fall
+    # back to the original filename
+    index_path = files_dir / '_index.json'
+    index = json.loads(index_path.read_text(encoding='utf-8')) if index_path.exists() else {}
+
+    def local_link(fid):
+        """Markdown link target of a downloaded attachment, or None."""
+        name = index.get(fid) or fnames.get(fid)
+        if name and (files_dir / name).is_file():
+            return link_target(f'{rel_files}/{name}')
+        return None
+
     def render_part(p):
         if isinstance(p, str):
             return clean(p)
@@ -79,9 +96,10 @@ def main():
             if ct == 'image_asset_pointer':
                 ap_ = p.get('asset_pointer', '')
                 fid = ap_.split('://', 1)[-1]
-                name = fnames.get(fid)
-                if name and (files_dir / name).exists():
-                    return f'![{name}]({rel_files}/{name})'
+                name = fnames.get(fid) or index.get(fid)
+                target = local_link(fid)
+                if target:
+                    return f'![{name}]({target})'
                 return f'*[image: {name or fid}]*'
             if ct == 'audio_transcription':
                 return clean(p.get('text', ''))
@@ -110,9 +128,10 @@ def main():
             # non-image attachments (PDFs etc.) referenced on this message
             for a in (md.get('attachments') or []):
                 name = a.get('name', '')
-                if name and f'({rel_files}/{name})' not in txt \
+                target = local_link(a['id'])
+                if name and (not target or f'({target})' not in txt) \
                         and not (a.get('mime_type', '') or '').startswith('image/'):
-                    mark = f'📎 [{name}]({rel_files}/{name})' if (files_dir / name).exists() \
+                    mark = f'📎 [{name}]({target})' if target \
                         else f'📎 *{name} (not downloaded)*'
                     txt += '\n' + mark
             if txt.strip():
@@ -153,8 +172,8 @@ def main():
                  '|---|---|---|---:|---|']
         for fid, a in fmeta.items():
             name = a.get('name', '')
-            local = f'[{rel_files}/{name}]({rel_files}/{name})' if (files_dir / name).exists() \
-                else 'missing'
+            target = local_link(fid)
+            local = f'[{rel_files}/{index.get(fid) or name}]({target})' if target else 'missing'
             lines.append(f"| {fid} | {name} | {a.get('mime_type', '')} | {a.get('size', '')} | {local} |")
         fm.write_text('\n'.join(lines) + '\n')
         print(f'{len(fmeta)} attachments -> {fm}')
