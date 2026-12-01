@@ -438,7 +438,14 @@ cmd_send() {
         cx_push "$name" "$nudge"; rc=$?
         case "$rc" in
           0) [ "$nudge" = 1 ] && echo "  → $name ($state, Codex daemon thread) — pushed with codex queue$([ "$state" = busy ] && echo ', it sees it after its current turn')"; continue;;
-          1) [ "$nudge" = 1 ] && echo "  → $name has nothing unread from this (is it a member of #$room?)"; continue;;
+          1) if [ "$nudge" = 1 ]; then
+               if [ "$member" = true ]; then
+                 echo "  → $name (Codex daemon thread) — mail already picked up"
+               else
+                 echo "  → $name — message stored in #$room; recipient has yet to join"
+               fi
+             fi
+             continue;;
           3) echo "  → $name: Codex accepted the mail, but could not wake the thread" >&2; continue;;
           *) [ "$nudge" = 1 ] && echo "  → $name: codex queue failed — message stored; it sees it when its hooks next run" >&2; continue;;
         esac

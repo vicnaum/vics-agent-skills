@@ -6,7 +6,7 @@ description: "Victor's session manager for Claude Code and Codex sessions: the s
 # sess web: where Victor sees and drives sessions
 
 sess (`~/github/sess`) is a local web app at **http://127.0.0.1:8787**. It runs as the launchd agent `com.sess.web`. Victor can do all of his session work there, without any iTerm windows:
-- **Sidebar:** projects, then sessions, collapsed to the current fork of each lineage. Claude Code and Codex sit side by side.
+- **Sidebar:** projects, then the current transcript of each branch. Claude Code and Codex sit side by side.
 - **Conversation:** read from the transcript (Claude) or from the Codex daemon. Tool calls are collapsed.
 - **Message box:** his messages reach you as normal typed prompts. For Claude that is the session's terminal input; for Codex, a turn on your thread.
 - **Dialogs as cards:** permission prompts, `AskUserQuestion` and plan approval (`ExitPlanMode`) show up as buttons. Codex command and patch approvals do too. Whoever answers first wins, the terminal or sess. So keep using these dialogs normally when you need a decision.
@@ -23,7 +23,7 @@ agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "tas
 - **`--worker`:** a helper for **your current task**, such as a parallel researcher, reviewer or builder that reports back to you. sess nests it under you, with its status rolled up onto your row.
 - **`--session`:** an **independent session**, for example one Victor asked you to start in another folder or for another project. It shows as its own session, marked "started by" you.
 - **Neither flag** means `auto`: a spawn into your folder or a subfolder of it counts as a worker, anything else as a session. Pass the flag when you know.
-- **Forks:** a session-stripper fork is neither. It stays in the same lineage, and sess shows the current fork.
+- **Forks:** stripping and rewinding continue the branch. If a native fork and its source both continue, the fork starts a separate branch.
 - Spawns are recorded in `~/.claude/agent-chat/spawns/<child-session-id>.json`, with `spawned_by` and `role`. The new agent registers itself on agent-chat under `<name>`.
 - **Codex daemon threads** have no terminal. agent-chat delivers DMs to them with `codex queue` (an idle thread is woken). Victor opens them in sess, or with `codex resume <thread-id>`.
 - Use a window (`--tab`, `--pane`) only when Victor explicitly asks to watch a terminal.
@@ -36,16 +36,14 @@ agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "tas
 
 # sess: session states and park
 
-# sess: session states and park
-
 `~/bin/sess` is `scripts/sess.py`. It reuses agent-chat's `keepalive.py`, which provides:
 - session discovery: live records, pid plus start time verified
 - transcript facts: exact request send time, context, cache warmth, pending background tasks
 - inbox delivery
 
-It also uses session-stripper's `strip-all` / `verify`.
+The web app uses `scripts/sess_api.py` (API version 1) for the skills integration. Stripping and verification run through the stripper CLI's JSON output.
 
-## States (per lineage: a session plus the forks stripped from it)
+## States per branch
 - **active**: the default. Victor will be back soon. The keepalive treats it normally.
 - **parked**: distilled, stripped into a fork, process stopped. Nothing runs and no tokens are spent. Resume the fork later.
 - **done**: finished. Hidden from `sess ls` unless `--all`.
@@ -64,7 +62,7 @@ sess park <session> [--notes | --no-notes] [--force] [--dry-run]
 2. **Notes.** sess sends the session a `[sess park]` message through its inbox. The session replies with PARK NOTES in a fixed shape between `<<<PARK NOTES>>>` and `<<<END PARK NOTES>>>`, then ends its turn. The notes are plain dialogue text, so they survive the strip.
 3. **Strip.** It runs `stripper strip-all --new-fork`: tool output, thinking and superseded attachments go, and every word of the dialogue stays. The fork must pass `verify` and contain the notes, or nothing else happens.
 4. **Stop.** It stops the old process: SIGTERM, or `claude stop` for background jobs. It refuses while the session is busy, or while background tasks it launched are still running, since stopping would kill them. `--force` overrides.
-5. **Record.** After the stop succeeds, sess marks the lineage parked in `~/.claude/sess/state.json` and saves the notes as `~/.claude/sess/cards/<lineage>.md`. A stop failure returns an error and leaves the verified fork on disk.
+5. **Record.** After the stop succeeds, sess marks the branch parked and saves its notes in `~/.claude/sess/state.json`. A stop failure returns an error and leaves the verified fork on disk.
 
 Resume with the command printed by sess. If the agent-chat `SessionStart` hook verifies the lineage and the original terminal or job, the name follows the fork automatically. When resuming into a new job or pane, re-register under the same name to pick up pending DMs.
 
@@ -75,5 +73,6 @@ Write the PARK NOTES exactly in the requested shape, as your reply. No tools, no
 ```
 sess ls [--all]                     state · status · context · cache · title · id · folder
 sess state <session> active|parked|done
+sess done <session>                 archive the branch, like Archive in the web app
 sess card <session>                 the park notes
 ```

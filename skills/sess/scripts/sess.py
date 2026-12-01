@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """sess: session states for Claude Code sessions, and `park`.
 
-States (per lineage: a session and the forks the stripper made from it):
+States (per branch: a session and its continuations):
   active   (default) - you'll be back soon
   parked   - put away: distilled into PARK NOTES, stripped into a fork, process stopped; resume the fork later
   done     - finished; hide it
@@ -13,10 +13,11 @@ park <session> [--notes | --no-notes] [--force] [--dry-run]
   2. strips the session into a fork with session-stripper (tool output, thinking, superseded attachments go;
      every word of the dialogue stays, including the notes) and verifies the fork
   3. stops the old process (refuses while background work runs or the session is busy, unless --force)
-  4. records the lineage as parked, with the notes as its card (~/.claude/sess/cards/)
+  4. records the branch as parked, with the notes in ~/.claude/sess/state.json
   Resume later: claude -r <fork-id>   (in its project folder; sess prints it)
 
 state <session> active|parked|done      set a state by hand
+done <session>                          archive the branch
 ls [--all]                              sessions with state, liveness, context and cache
 card <session>                          print the park notes
 
@@ -25,23 +26,23 @@ card <session>                          print the park notes
 import glob
 import json
 import os
-import re
-import signal
 import subprocess
 import sys
 import time
 from datetime import datetime
+
+from sess_branches import CLAUDE_HOME, branch_heads
+from sess_state import SESS_DIR, StateStore
+from sess_api import live_sessions, stop_process, strip_all, verify
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SKILLS = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(SKILLS, "agent-chat", "scripts"))
 import keepalive as ka  # noqa: E402  (session discovery, transcript facts, inbox sending)
 
-CC = os.path.expanduser("~/.claude")
-SESS = os.path.join(CC, "sess")
-STATE = os.path.join(SESS, "state.json")
-CARDS = os.path.join(SESS, "cards")
-STRIPPER = os.path.join(SKILLS, "session-stripper", "scripts", "stripper.py")
+CC = str(CLAUDE_HOME)
+SESS = str(SESS_DIR)
+STORE = StateStore()
 BEGIN, END = "<<<PARK NOTES>>>", "<<<END PARK NOTES>>>"
 NOTES_TIMEOUT = 15 * 60
 
@@ -65,32 +66,6 @@ def notes_prompt(orig_sid, agent):
         f"anything else can be looked up there.")
 
 
-# ---------- state ----------
-
-def load_state():
-    return ka.read_json(STATE, {"lineages": {}})
-
-
-def save_state(st):
-    ka.write_json(STATE, st)
-
-
-def lineage_of(sid, st):
-    for lid, l in st["lineages"].items():
-        if sid == lid or sid in l.get("sessions", []):
-            return lid
-    return None
-
-
-def set_state(st, sid, state, **extra):
-    lid = lineage_of(sid, st) or sid
-    l = st["lineages"].setdefault(lid, {"sessions": [sid], "current": sid})
-    if sid not in l["sessions"]:
-        l["sessions"].append(sid)
-    l.update(state=state, since=time.time(), **extra)
-    return lid
-
-
 # ---------- resolving a session ----------
 
 def find_transcript(sid):
@@ -102,14 +77,14 @@ def resolve(target):
     """-> (sid, transcript path, live record or None)"""
     if target.endswith(".jsonl") and os.path.exists(target):
         sid = os.path.basename(target)[:-6]
-        return sid, target, next((r for r in ka.live_sessions() if r["sessionId"] == sid), None)
-    sid = ka.resolve_session(target)
+        return sid, target, next((r for r in live_sessions() if r["sessionId"] == sid), None)
+    sid = ka.resolve_session(target) if CC == ka.CC else None
     if not sid:
         hits = [os.path.basename(p)[:-6] for p in glob.glob(os.path.join(CC, "projects", "*", target + "*.jsonl"))]
         sid = hits[0] if len(hits) == 1 else None
     if not sid:
         sys.exit(f"sess: no single session matches '{target}'")
-    live = [r for r in ka.live_sessions() if r["sessionId"] == sid]
+    live = [r for r in live_sessions() if r["sessionId"] == sid]
     if len(live) > 1:
         sys.exit(f"sess: {len(live)} live processes hold {sid} - refusing")
     path = find_transcript(sid)
@@ -166,31 +141,6 @@ def notes_in(path, after_ts=0):
 
 # ---------- park ----------
 
-def stop_process(rec, force=False):
-    pid = rec["pid"]
-    again = ka.session_record(rec["_path"])
-    ok = ("idle", "shell") if force else ("idle",)   # "shell" = idle prompt while a background shell runs
-    if not again or again["sessionId"] != rec["sessionId"] or again.get("status") not in ok:
-        raise RuntimeError(f"session state changed before stopping (now: {again and again.get('status')})")
-    if rec.get("kind") not in (None, "interactive") and rec.get("jobId"):
-        r = subprocess.run(["claude", "stop", rec["jobId"]], capture_output=True, text=True)
-        if r.returncode:
-            raise RuntimeError(f"claude stop {rec['jobId']} failed: {r.stderr.strip()}")
-        # drop the old job from agent view: `claude attach <job>` would resume the UNSTRIPPED original.
-        # The transcript stays on disk (claude --resume still finds it).
-        for _ in range(10):
-            if subprocess.run(["claude", "rm", rec["jobId"]], capture_output=True, text=True).returncode == 0:
-                return f"background job {rec['jobId']} stopped and removed from agent view"
-            time.sleep(1)
-        return f"background job {rec['jobId']} stopped (still listed in agent view: claude rm {rec['jobId']})"
-    os.kill(pid, signal.SIGTERM)
-    for _ in range(20):
-        time.sleep(0.5)
-        if ka.session_record(rec["_path"]) is None:
-            return f"process {pid} exited"
-    raise RuntimeError(f"process {pid} still running 10 s after SIGTERM - left as is (the fork is ready)")
-
-
 def cmd_park(args):
     if "--self" in args:  # /park inside a session: this session, notes already written in this turn
         sid_env = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -215,7 +165,6 @@ def cmd_park(args):
     sid, path, rec = resolve(target)
     if written:
         return park_after_own_notes(sid, path, rec)
-    st = load_state()
     facts = ka.scan_transcript(path, rec["_proc_start"] if rec else 0)
     warm_cost, cold_cost = money(facts)
     age = facts["age_min"]
@@ -275,7 +224,7 @@ def cmd_park(args):
         if not notes:
             sys.exit("sess: no park notes after 15 min - nothing was stripped")
         print(f"  notes written ({len(notes)} chars)")
-    finish_park(sid, path, rec, facts, name, agent, notes, st, force)
+    finish_park(sid, path, rec, facts, name, agent, notes, force)
 
 
 def park_after_own_notes(sid, path, rec):
@@ -285,7 +234,7 @@ def park_after_own_notes(sid, path, rec):
     deadline = time.time() + NOTES_TIMEOUT
     while time.time() < deadline:
         time.sleep(3)
-        rec = next((r for r in ka.live_sessions() if r["sessionId"] == sid), None)
+        rec = next((r for r in live_sessions() if r["sessionId"] == sid), None)
         if not rec:
             break  # already gone: strip anyway, the notes are on disk
         if rec.get("status") == "idle":
@@ -301,20 +250,22 @@ def park_after_own_notes(sid, path, rec):
         sys.exit("sess: background work is still running: " + "; ".join(facts["pending_tasks"].values())
                  + " - not parking (run `sess park <session> --no-notes --force` to override)")
     name = (rec or {}).get("name") or sid[:8]
-    finish_park(sid, path, rec, facts, name, ka.agent_name(sid), notes, load_state())
+    finish_park(sid, path, rec, facts, name, ka.agent_name(sid), notes)
 
 
-def finish_park(sid, path, rec, facts, name, agent, notes, st, force=False):
+def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     # 2. strip into a fork
-    r = subprocess.run([sys.executable, STRIPPER, "strip-all", path, "--new-fork"], capture_output=True, text=True)
-    m = re.search(r"claude -r ([0-9a-f-]{36})", r.stdout + r.stderr)
-    if r.returncode or not m:
-        sys.exit(f"sess: strip failed - nothing else was done\n{(r.stdout + r.stderr)[-1500:]}")
-    fork = m.group(1)
-    fork_path = find_transcript(fork)
-    v = subprocess.run([sys.executable, STRIPPER, "verify", fork_path], capture_output=True, text=True)
-    if v.returncode:
-        sys.exit(f"sess: the fork {fork} fails verify - the original is untouched and still running\n{v.stdout[-800:]}")
+    live = {r["sessionId"] for r in live_sessions()}
+    STORE.view(live=live, candidates=(sid,), paths=(path,))
+    try:
+        result = strip_all(path)
+    except RuntimeError as e:
+        sys.exit(f"sess: strip failed - nothing else was done\n{e}")
+    fork, fork_path = result["fork"], result["path"]
+    try:
+        verify(fork_path)
+    except RuntimeError as e:
+        sys.exit(f"sess: the fork {fork} fails verify - the original is untouched\n{e}")
     if notes and not notes_in(fork_path):
         sys.exit(f"sess: the park notes are not in the fork {fork} - not stopping anything")
     fk = ka.scan_transcript(fork_path, 0)
@@ -330,21 +281,13 @@ def finish_park(sid, path, rec, facts, name, agent, notes, st, force=False):
 
     # 4. record
     cwd = (rec or {}).get("cwd") or transcript_meta(path)[0] or ""
-    lid = set_state(st, sid, "parked", current=fork, name=name, agent=agent, cwd=cwd,
-                    parked_ctx=facts["ctx"], fork_ctx=fk["ctx"])
-    l = st["lineages"][lid]
-    if fork not in l["sessions"]:
-        l["sessions"].append(fork)
+    park_card = {}
     if notes:
-        os.makedirs(CARDS, exist_ok=True)
-        card = os.path.join(CARDS, f"{lid}.md")
-        with open(card, "w") as f:
-            f.write(f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: claude -r {fork}\n\n{notes}\n")
-        l["card"] = card
-    save_state(st)
+        park_card["notes"] = f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: claude -r {fork}\n\n{notes}\n"
     bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
-    l["background"] = bg
-    save_state(st)
+    STORE.set_state("parked", sid=sid, path=path, live={r["sessionId"] for r in live_sessions()},
+                    current=fork, park_title=name, agent=agent, cwd=cwd, parked_ctx=facts["ctx"],
+                    fork_ctx=fk["ctx"], background=bg, **park_card)
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
     print(f"  {stopped}; parked.\n  resume: cd {cwd} && {how}")
 
@@ -354,39 +297,53 @@ def finish_park(sid, path, rec, facts, name, agent, notes, st, force=False):
 def cmd_state(args):
     if len(args) != 2 or args[1] not in ("active", "parked", "done"):
         sys.exit("usage: sess state <session> active|parked|done")
-    sid, _, _ = resolve(args[0])
-    st = load_state()
-    lid = set_state(st, sid, args[1])
-    save_state(st)
-    print(f"{sid[:8]} (lineage {lid[:8]}): {args[1]}")
+    sid, path, _ = resolve(args[0])
+    bid = STORE.set_state(args[1], sid=sid, path=path, live={r["sessionId"] for r in live_sessions()})
+    print(f"{sid[:8]} (branch {bid[:8]}): {args[1]}")
+
+
+def cmd_done(args):
+    if len(args) != 1:
+        sys.exit("usage: sess done <session>")
+    cmd_state([args[0], "done"])
 
 
 def cmd_card(args):
-    sid, _, _ = resolve(args[0])
-    st = load_state()
-    l = st["lineages"].get(lineage_of(sid, st) or "", {})
-    if not l.get("card"):
+    if len(args) != 1:
+        sys.exit("usage: sess card <session>")
+    sid, path, _ = resolve(args[0])
+    view = STORE.view(candidates=(sid,), paths=(path,))
+    notes = view.data["branches"].get(view.id_of(sid), {}).get("notes")
+    if not notes:
         sys.exit("sess: no park notes for that session")
-    print(open(l["card"]).read())
+    print(notes.rstrip())
 
 
 def cmd_ls(args):
-    st = load_state()
-    live = {r["sessionId"]: r for r in ka.live_sessions()}
+    live = {r["sessionId"]: r for r in live_sessions()}
+    view = STORE.view(live=live)
+    branches = view.data["branches"]
+    facts = {**{sid: {} for sid in live}, **view.facts}
+    bids = {bid for bid, entry in branches.items() if entry.get("state")} | {view.id_of(sid) for sid in live}
+    groups = {bid: [] for bid in bids}
+    for sid in facts.keys() - view.abandoned:
+        bid = view.id_of(sid)
+        if bid in groups:
+            groups[bid].append(sid)
     rows = []
-    for sid, r in live.items():
-        lid = lineage_of(sid, st)
-        state = st["lineages"][lid]["state"] if lid else "active"
-        if state == "parked":   # resumed after parking: it's active again
-            set_state(st, sid, "active")
-            state = "active"
-        rows.append((sid, r.get("name") or sid[:8], state, r.get("status", "?"), r.get("cwd", "")))
-    for lid, l in st["lineages"].items():
-        cur = l.get("current", lid)
-        if cur in live or (l.get("state") == "done" and "--all" not in args):
+    for bid, members in groups.items():
+        if bid.startswith("codex:"):
             continue
-        rows.append((cur, l.get("name") or cur[:8], l.get("state", "active"), "closed", l.get("cwd") or ""))
-    save_state(st)
+        b = branches.get(bid, {})
+        cur = (branch_heads(members, facts, live, b.get("current"), view.data["links"])
+               if members else b.get("current", bid))
+        rec = live.get(cur, {})
+        state = b.get("state", "active")
+        if state == "done" and "--all" not in args:
+            continue
+        name = b.get("name") or rec.get("name") or b.get("park_title") or cur[:8]
+        cwd = rec.get("cwd") or b.get("cwd") or ""
+        rows.append((cur, name, state, rec.get("status", "closed"), cwd))
     for sid, name, state, status, cwd in sorted(rows, key=lambda x: (x[2] != "active", x[3] == "closed", x[1])):
         p = find_transcript(sid)
         info = ""
@@ -405,7 +362,7 @@ def main():
         print(__doc__)
         return
     cmd, args = sys.argv[1], sys.argv[2:]
-    {"park": cmd_park, "state": cmd_state, "card": cmd_card, "ls": cmd_ls}.get(
+    {"park": cmd_park, "state": cmd_state, "done": cmd_done, "card": cmd_card, "ls": cmd_ls}.get(
         cmd, lambda a: sys.exit(f"sess: unknown command {cmd}"))(args)
 
 

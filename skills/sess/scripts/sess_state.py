@@ -1,0 +1,258 @@
+"""The locked state reducer used by sess and its web app."""
+import fcntl
+import json
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from sess_branches import CLAUDE_HOME, branch_ids, transcript_facts
+
+SESS_DIR = Path(os.environ.get("SESS_DIR") or CLAUDE_HOME / "sess").expanduser()
+STATE_VERSION = 1
+_ANY = object()
+
+
+def _read(path):
+    try:
+        value = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"expected an object in {path}")
+    return value
+
+
+def _write(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _member(key):
+    return key.split(":", 1)[-1] if not key.startswith("codex:") else key
+
+
+@dataclass
+class StateView:
+    data: dict
+    facts: dict
+    ids: dict
+    roots: dict
+    abandoned: set
+
+    def id_of(self, sid):
+        return self.ids.get(sid, sid)
+
+
+class StateStore:
+    def __init__(self, directory=SESS_DIR):
+        self.dir = Path(directory)
+        self.path = self.dir / "state.json"
+
+    def revision(self):
+        try:
+            return self.path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    @contextmanager
+    def _edit(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with (self.dir / "state.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = _read(self.path)
+            before = json.dumps(data)
+            yield data
+            if json.dumps(data) != before:
+                _write(self.path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+
+    def _backup(self, path):
+        backup = path.with_suffix(path.suffix + ".pre-branch-ids.bak")
+        if path.exists() and not backup.exists():
+            _write(backup, path.read_bytes())
+
+    def _migrate(self, data, live, candidates, paths):
+        old_paths = [self.dir / f for f in ("kept.json", "names.json", "relations.json")]
+        kept, names, roles = map(_read, old_paths)
+        lineages = data.get("lineages", {})
+        links = {}
+        for lid, record in lineages.items():
+            chain = list(dict.fromkeys([lid, *record.get("sessions", []), record.get("current") or lid]))
+            links.update(zip(chain[1:], chain))
+
+        web_keys = (set(kept.get("kept", {})) | set(kept.get("done", {})) |
+                    set(names.get("sessions", {})) | set(roles))
+        tracked = {_member(k) for k in web_keys} | set(lineages) | set(links)
+        facts = transcript_facts(tracked | set(candidates) | set(live), paths)
+        ids, _, splits, _ = branch_ids(facts, live, tracked, links=links)
+
+        def branch(key):
+            # The old bare lineage key belongs to its main branch. Split keys follow their member.
+            member = _member(key)
+            return ids.get(member, member) if member != key else key
+
+        branches, projects = {}, {}
+        for lid, old in sorted(lineages.items(), key=lambda item: item[1].get("since", 0)):
+            bid = ids.get(old.get("current") or lid, ids.get(lid, lid))
+            rec = branches.setdefault(bid, {})
+            rec.update({k: v for k, v in old.items() if k not in ("sessions", "card", "name")})
+            if old.get("name"):
+                rec["park_title"] = old["name"]
+            if old.get("card"):
+                card = self.dir / "cards" / Path(old["card"]).name
+                try:
+                    rec["notes"] = card.read_text(errors="replace")
+                except FileNotFoundError:
+                    pass  # the backup still records the original card reference
+        for key in kept.get("kept", {}):
+            branches.setdefault(branch(key), {})["kept"] = True
+        for key, since in sorted(kept.get("done", {}).items(), key=lambda item: item[1]):
+            rec = branches.setdefault(branch(key), {})
+            if since >= rec.get("since", 0):
+                rec.update(state="done", since=since, kept=False)
+        for rec in branches.values():
+            if rec.get("state") == "done":
+                rec["kept"] = False
+        for key, role in sorted(roles.items(), key=lambda item: _member(item[0]) != item[0]):
+            if role in ("worker", "session"):
+                branches.setdefault(branch(key), {})["role"] = role
+        for key, name in sorted(names.get("sessions", {}).items(),
+                                key=lambda item: (item[1].get("by") == "victor", item[1].get("at", 0))):
+            if name.get("name"):
+                branches.setdefault(branch(key), {}).update(name=name["name"], name_by=name.get("by"))
+        for cwd, name in names.get("projects", {}).items():
+            if name.get("name"):
+                projects.setdefault(cwd, {}).update(name=name["name"], name_by=name.get("by"))
+        for bucket, archived in (("projects_archived", True), ("projects_unarchived", False)):
+            for cwd in kept.get(bucket, {}):
+                projects.setdefault(cwd, {})["archived"] = archived
+
+        for path in (self.path, *old_paths):
+            self._backup(path)
+        data.clear()
+        data.update(version=STATE_VERSION, branches=branches, projects=projects, splits=sorted(splits), links=links)
+        if kept.get("seeded"):
+            data["kept_seeded"] = kept["seeded"]
+        return facts
+
+    def _ready(self, data, live=(), candidates=(), paths=()):
+        if "version" not in data:
+            return self._migrate(data, live, candidates, paths)
+        if data["version"] != STATE_VERSION:
+            raise ValueError(f"unsupported sess state version {data['version']}")
+        if not (all(isinstance(data.get(key), dict) for key in ("branches", "projects", "links"))
+                and isinstance(data.get("splits"), list)):
+            raise ValueError("invalid sess state structure")
+        return None
+
+    def _view(self, data, live=(), candidates=(), paths=()):
+        facts = self._ready(data, live, candidates, paths)
+        tracked = set(data["branches"])
+        tracked.update(b["current"] for b in data["branches"].values() if b.get("current"))
+        if facts is None:
+            facts = transcript_facts(tracked | set(candidates) | set(live), paths)
+        ids, roots, splits, abandoned = branch_ids(facts, live, tracked, data["splits"], data["links"])
+        if splits:
+            data["splits"] = sorted(set(data["splits"]) | splits)
+        # Resuming a member activates its parked branch. A running source of a newer
+        # closed continuation has already been superseded and doesn't activate it.
+        if live:
+            parents = {sid: f.get("parent") or data["links"].get(sid) for sid, f in facts.items()}
+            superseded = {parent for sid, parent in parents.items()
+                          if sid not in abandoned and ids.get(parent) == ids.get(sid)}
+            for sid in set(live) - superseded:
+                rec = data["branches"].get(ids.get(sid, sid), {})
+                if rec.get("state") == "parked":
+                    rec.update(state="active", since=time.time())
+        return StateView(data, facts, ids, roots, abandoned)
+
+    def view(self, live=(), candidates=(), paths=()):
+        with self._edit() as data:
+            return self._view(data, live, candidates, paths)
+
+    def _key(self, data, key, *, sid=None, live=(), paths=()):
+        if sid:
+            if sid.startswith("codex:"):
+                self._ready(data)
+                return sid
+            return self._view(data, live, (sid,), paths).id_of(sid)
+        if not isinstance(key, str) or not key:
+            raise ValueError("branch key required")
+        member = _member(key)
+        if member != key:
+            return self._view(data, live, (member,)).id_of(member)
+        self._ready(data)
+        return key
+
+    def set_state(self, state, *, key=None, sid=None, live=(), path=None, **fields):
+        if state not in ("active", "parked", "done"):
+            raise ValueError("state must be active, parked or done")
+        with self._edit() as data:
+            bid = self._key(data, key, sid=sid, live=live, paths=(path,) if path else ())
+            rec = data["branches"].setdefault(bid, {})
+            if rec.get("state") != state or fields:
+                rec.update(state=state, since=time.time(), **fields)
+            if state == "done":
+                rec["kept"] = False
+            if sid and fields.get("current") and sid != fields["current"]:
+                data["links"][fields["current"]] = sid
+            return bid
+
+    def set_kept(self, key, kept):
+        with self._edit() as data:
+            bid = self._key(data, key)
+            data["branches"].setdefault(bid, {})["kept"] = bool(kept)
+
+    def seed_kept(self, keys):
+        with self._edit() as data:
+            self._ready(data)
+            if not data.get("kept_seeded"):
+                for key in keys:
+                    rec = data["branches"].setdefault(key, {})
+                    if rec.get("state") != "done":
+                        rec.setdefault("kept", True)
+                data["kept_seeded"] = time.time()
+            return data
+
+    def set_role(self, key, role):
+        if role not in (None, "worker", "session"):
+            raise ValueError("role must be worker, session or null")
+        with self._edit() as data:
+            bid = self._key(data, key)
+            rec = data["branches"].setdefault(bid, {})
+            if role is None:
+                rec.pop("role", None)
+            else:
+                rec["role"] = role
+
+    def set_project_archived(self, cwd, archived):
+        with self._edit() as data:
+            self._ready(data)
+            data["projects"].setdefault(cwd, {})["archived"] = bool(archived)
+
+    def rename(self, updates, by, *, project=False, expected=_ANY):
+        with self._edit() as data:
+            self._ready(data)
+            bucket = data["projects" if project else "branches"]
+            for ident, name in updates.items():
+                key = ident if project else self._key(data, ident)
+                rec = bucket.setdefault(key, {})
+                if expected is not _ANY:
+                    old = expected.get(ident, {})
+                    if any(rec.get(k) != old.get(k) for k in ("name", "name_by")):
+                        continue
+                if name:
+                    rec.update(name=name, name_by=by)
+                else:
+                    rec.pop("name", None)
+                    rec.pop("name_by", None)
