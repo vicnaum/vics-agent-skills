@@ -192,7 +192,7 @@ respawn_bg() {
   # The daemon resumes a stopped job under its own id with its saved options;
   # the kickoff rides on the command line like a terminal relaunch.
   local out
-  out=$(/bin/sh -c "$RELAUNCH $(sq "$KICKOFF")" 2>&1 </dev/null) || { printf '%s\n' "$out" >> "$LOG"; abort "relaunch failed: $RELAUNCH"; }
+  out=$(/bin/sh -c "$RELAUNCH${KICKOFF:+ $(sq "$KICKOFF")}" 2>&1 </dev/null) || { printf '%s\n' "$out" >> "$LOG"; abort "relaunch failed: $RELAUNCH"; }
   printf '%s\n' "$out" >> "$LOG"
   case "$out" in *"started a copy"*|*"started a restricted copy"*)
     abort "the daemon started a COPY instead of resuming $SID (see above) — the original is stopped with the swap applied; resume it: claude attach $TA";;
@@ -262,7 +262,7 @@ apply_swap
 
 # No prompt is ever typed into a booting TUI or into a shell after failed boot.
 # Codex and Claude both accept their initial prompt as a command-line argument.
-LAUNCH="$RELAUNCH $(sq "$KICKOFF")"
+LAUNCH="$RELAUNCH${KICKOFF:+ $(sq "$KICKOFF")}"
 prove_shell || abort "shell changed before launch"
 write_text "$LAUNCH" || abort "launch text failed"
 sleep 1

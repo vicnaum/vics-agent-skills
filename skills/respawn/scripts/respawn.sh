@@ -6,7 +6,7 @@
 # LAST action, then ends its turn; a detached watcher does the rest.
 #
 # Usage:
-#   respawn.sh [<session-id>] [--swap <pending>] [--prompt "kickoff"] [--grace N] [--force] [--cmd "claude ..."] [--dry-run]
+#   respawn.sh [<session-id>] [--swap <pending>] [--prompt "kickoff" | --no-prompt] [--grace N] [--force] [--cmd "claude ..."] [--dry-run]
 #
 # <session-id>  session to resume. Default: the verified calling session (this
 #               session) — correct for in-place strips. Pass the NEW id after
@@ -47,10 +47,11 @@ mkdir -p "$BASE"
 die() { echo "respawn: $*" >&2; exit 1; }
 sq() { local s="$1" q="'"; s=${s//$q/$q\\$q$q}; printf '%s%s%s' "$q" "$s" "$q"; }
 
-SID="" KICKOFF="" GRACE=15 FORCE="" DRY="" CMD="" SWAP=""
+SID="" KICKOFF="" GRACE=15 FORCE="" DRY="" CMD="" SWAP="" NOKICK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt) KICKOFF="$2"; shift 2;;
+    --no-prompt) NOKICK=1; shift;;
     --grace) GRACE="$2"; shift 2;;
     --force) FORCE=1; shift;;
     --cmd) CMD="$2"; shift 2;;
@@ -164,6 +165,7 @@ if [ -n "$DRY" ]; then
   exit 0
 fi
 
+[ -n "$NOKICK" ] && KICKOFF=""   # --no-prompt: resume without a kickoff message
 nohup "$SCRIPT_DIR/respawn-watcher.sh" "$TB" "$TA" "$SID" "$RELAUNCH" "$KICKOFF" "$GRACE" "$WAIT_EXIT" "$DRY" "$CLI" "$SWAP" "$STRIPPER" "$ORIGIN_SID" "$TTY_PATH" "$CLI_PID" "$CLI_BIRTH" "$SHELL_PID" "$SHELL_BIRTH" "$AC" \
   >> "$BASE/respawn.log" 2>&1 &
 disown
