@@ -439,6 +439,7 @@ cmd_send() {
         case "$rc" in
           0) [ "$nudge" = 1 ] && echo "  → $name ($state, Codex daemon thread) — pushed with codex queue$([ "$state" = busy ] && echo ', it sees it after its current turn')"; continue;;
           1) [ "$nudge" = 1 ] && echo "  → $name has nothing unread from this (is it a member of #$room?)"; continue;;
+          3) echo "  → $name: Codex accepted the mail, but could not wake the thread" >&2; continue;;
           *) [ "$nudge" = 1 ] && echo "  → $name: codex queue failed — message stored; it sees it when its hooks next run" >&2; continue;;
         esac
       fi
@@ -791,7 +792,7 @@ oc_push() {
 }
 
 # cx_push <name> <wake:0|1> — queue unread mail in bounded batches.
-# rc 0 delivered · 1 nothing unread · 2 some mail remains unread
+# rc 0 delivered · 1 nothing unread · 2 some mail remains unread · 3 accepted, wake failed
 cx_push() {
   python3 "$CODEXD_PY" mail "$BASE" "$1" "$(reg_get "$1" session_id)" "$2"
 }
@@ -2205,10 +2206,9 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
 
   if [ "$place" = bg ] && [ "$cli" = codex ]; then
     # Codex: a thread in the app-server daemon — no window; mail reaches it through `codex queue`
-    local tid bypass="" rc=0
+    local tid rc=0
     kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name — then check in with: agent-chat read.$instructions"
-    case " $cmd " in *" --dangerously-bypass-approvals-and-sandbox "*|*" --yolo "*) bypass="--bypass";; esac
-    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" $bypass "$kickoff") || rc=$?
+    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" --codex-command "$cmd" -- "$kickoff") || rc=$?
     if [ -n "$tid" ]; then
       publish_spawn "$record" "$tid" codex || echo "agent-chat: couldn't record spawn for $tid" >&2
     fi

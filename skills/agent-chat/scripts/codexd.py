@@ -12,15 +12,18 @@ The daemon (`codex app-server daemon version`) speaks JSON-RPC over WebSocket on
 existing thread go through `codex queue --thread <id> --message ... [--resume]` (agent-chat calls that itself).
 Stdlib only, on purpose: agent-chat must not depend on anything else.
 """
+import argparse
 import base64
 import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import struct
 import subprocess
 import sys
+import time
 
 
 def sock_path():
@@ -34,21 +37,38 @@ def sock_path():
 
 class RPC:
     def __init__(self):
+        path = sock_path()
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.s.settimeout(60)
-        self.s.connect(sock_path())
+        try:
+            self.s.settimeout(5)
+            self._upgrade(path)
+            self.s.settimeout(60)
+            self.n = 0
+            self.call("initialize", {"clientInfo": {"name": "agent-chat", "version": "1"}})
+            self._send({"jsonrpc": "2.0", "method": "initialized"})
+        except BaseException:
+            self.s.close()
+            raise
+
+    def _upgrade(self, path):
+        self.s.connect(path)
         key = base64.b64encode(os.urandom(16)).decode()
         self.s.sendall((f"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                         f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
+        deadline = time.monotonic() + 5
         while b"\r\n\r\n" not in head:
-            head += self.s.recv(4096)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Codex WebSocket handshake timed out")
+            self.s.settimeout(remaining)
+            chunk = self.s.recv(4096)
+            if not chunk or len(head) > 65536:
+                raise ConnectionError("incomplete Codex WebSocket handshake")
+            head += chunk
         head, self.buf = head.split(b"\r\n\r\n", 1)
         if b" 101 " not in head.split(b"\r\n")[0]:
             raise RuntimeError("daemon refused the websocket upgrade")
-        self.n = 0
-        self.call("initialize", {"clientInfo": {"name": "agent-chat", "version": "1"}})
-        self._send({"jsonrpc": "2.0", "method": "initialized"})
 
     def _recv(self, n):
         while len(self.buf) < n:
@@ -60,9 +80,11 @@ class RPC:
         return out
 
     def _send(self, obj):
-        data = json.dumps(obj).encode()
+        self._send_frame(0x1, json.dumps(obj).encode())
+
+    def _send_frame(self, opcode, data):
         n = len(data)
-        hdr = bytearray([0x81])
+        hdr = bytearray([0x80 | opcode])
         if n < 126:
             hdr.append(0x80 | n)
         elif n < 65536:
@@ -83,7 +105,10 @@ class RPC:
                 n = struct.unpack(">Q", self._recv(8))[0]
             payload = self._recv(n)
             op = b1 & 0x0F
-            if op in (0x9, 0xA):
+            if op == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if op == 0xA:
                 continue
             if op == 0x8:
                 raise RuntimeError("daemon closed the connection")
@@ -105,28 +130,47 @@ class RPC:
                 self._send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not handled"}})
 
 
+def spawn_options(command):
+    parser = argparse.ArgumentParser(prog="agent-chat spawn --bg --cmd codex", add_help=False, allow_abbrev=False)
+    parser.add_argument("-m", "--model")
+    parser.add_argument("-s", "--sandbox", choices=("read-only", "workspace-write", "danger-full-access"))
+    parser.add_argument("-a", "--ask-for-approval", choices=("on-request", "never"))
+    parser.add_argument("--yolo", "--dangerously-bypass-approvals-and-sandbox", action="store_true")
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:
+        parser.error(str(e))
+    if not argv or os.path.basename(argv[0]) not in ("codex", "codex.js"):
+        parser.error("expected codex followed by supported startup flags")
+    options = parser.parse_args(argv[1:])
+    if options.yolo and (options.sandbox is not None or options.ask_for_approval is not None):
+        parser.error("bypass conflicts with an explicit sandbox or approval policy")
+    return options
+
+
 def cmd_start(args):
-    d, name, bypass, model, prompt = None, None, False, None, ""
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--dir":
-            d = args[i + 1]; i += 2
-        elif a == "--name":
-            name = args[i + 1]; i += 2
-        elif a == "--model":
-            model = args[i + 1]; i += 2
-        elif a == "--bypass":
-            bypass = True; i += 1
-        elif a == "--prompt-file":
-            prompt = open(args[i + 1]).read(); i += 2
-        else:
-            prompt = a; i += 1
+    parser = argparse.ArgumentParser(prog="codexd.py start", allow_abbrev=False)
+    parser.add_argument("--dir", required=True)
+    parser.add_argument("--name")
+    parser.add_argument("--bypass", action="store_true")
+    parser.add_argument("--model")
+    parser.add_argument("--codex-command")
+    parser.add_argument("--prompt-file", type=Path)
+    parser.add_argument("prompt", nargs="?", default="")
+    options = parser.parse_args(args)
+    d, name = options.dir, options.name
+    spawn = spawn_options(options.codex_command) if options.codex_command is not None else None
+    prompt = options.prompt_file.read_text() if options.prompt_file else options.prompt
     if not d or not os.path.isdir(d):
         sys.exit(f"codexd: no such directory: {d}")
     params = {"cwd": os.path.realpath(d), "serviceName": "agent-chat"}
-    if bypass:
+    if options.bypass or (spawn and spawn.yolo):
         params.update(approvalPolicy="never", sandbox="danger-full-access")
+    if spawn and spawn.ask_for_approval:
+        params["approvalPolicy"] = spawn.ask_for_approval
+    if spawn and spawn.sandbox:
+        params["sandbox"] = spawn.sandbox
+    model = spawn.model if spawn else options.model
     if model:
         params["model"] = model
     try:
@@ -155,7 +199,7 @@ def thread_status(tid):
 def cmd_state(args):
     try:
         st = thread_status(args[0])
-    except RuntimeError as e:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as e:
         print(f"offline\t{e}")
         return
     typ, flags = st.get("type"), st.get("activeFlags") or []
@@ -261,6 +305,7 @@ def cmd_mail(args, push):
         if reg["session_id"] != tid:
             sys.exit(2)
         sent = False
+        wake_failed = False
         batch = next(batches, None)
         while batch:
             text, moves = batch
@@ -270,14 +315,16 @@ def cmd_mail(args, push):
                 if wake == "1" and (batch is None or not batch[0]):
                     cmd.append("--resume")
                 try:
-                    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 except OSError:
                     sys.exit(2)
                 if result.returncode:
                     sys.exit(2)
                 sent = True
+                wake_failed = wake_failed or (
+                    "--resume" in cmd and "message was queued, but could not resume" in result.stderr.lower())
             commit_mail(moves)
-        sys.exit(0 if sent else 1)
+        sys.exit(3 if wake_failed else 0 if sent else 1)
 
 
 if __name__ == "__main__":
