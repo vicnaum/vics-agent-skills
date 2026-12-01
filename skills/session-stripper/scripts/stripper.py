@@ -151,6 +151,9 @@ def _prepare_target(args, operation: str, default_mode: str = "fork"):
     from lib.pending import is_pending, ensure_pending, pending_path, original_of
     from lib.fork import find_reusable_fork, read_state, is_untouched, write_state
     target = Path(args.session).expanduser().absolute()
+    in_place = getattr(args, "in_place", False) or default_mode == "in-place"
+    if getattr(args, "new_fork", False) and (in_place or is_pending(target)):
+        raise SystemExit("stripper: --new-fork requires a non-pending session and fork mode")
     if is_pending(target):
         # An explicit pending copy: the in-place flow, whatever the default.
         # (The preserved-thinking step and calibration read the live original.)
@@ -159,7 +162,6 @@ def _prepare_target(args, operation: str, default_mode: str = "fork"):
         args.no_backup = True
         return args.session
 
-    in_place = getattr(args, "in_place", False) or default_mode == "in-place"
     if not in_place:
         args.no_backup = True
         state = read_state(target)

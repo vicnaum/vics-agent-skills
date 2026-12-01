@@ -47,7 +47,7 @@ NOTES_TIMEOUT = 15 * 60
 
 
 def notes_prompt(orig_sid, agent):
-    reg = f"run `agent-chat register {agent}` first, " if agent else ""
+    reg = f"if agent-chat hasn't rebound the name, run `agent-chat register {agent}` first, " if agent else ""
     return (
         f"[sess park] Victor is parking this session: right after your reply it will be stripped of tool output "
         f"and thinking (every word of the dialogue stays) and closed; he'll resume the stripped copy later. "
@@ -233,8 +233,8 @@ def cmd_park(args):
         sys.exit("sess: background work is still running: " + "; ".join(facts["pending_tasks"].values())
                  + "\n  stopping the session would kill it. Wait for it, or --force.")
     if agent and ka.recent_dm(agent, 12):
-        print(f"  note: '{agent}' exchanged agent-chat DMs in the last 12 h; DMs to it are stored, not delivered, "
-              f"until it is resumed and re-registers.")
+        print(f"  note: '{agent}' exchanged agent-chat DMs in the last 12 h. "
+              "New DMs will wait for the agent to resume and rebind its name.")
 
     # notes: price it
     if want_notes is None:
@@ -326,8 +326,7 @@ def finish_park(sid, path, rec, facts, name, agent, notes, st, force=False):
         try:
             stopped = stop_process(rec, force)
         except Exception as e:
-            print(f"  WARNING: {e}")
-            stopped = f"NOT stopped ({e})"
+            sys.exit(f"sess: park failed while stopping the original: {e}")
 
     # 4. record
     cwd = (rec or {}).get("cwd") or transcript_meta(path)[0] or ""

@@ -24,7 +24,7 @@ agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "tas
 - **`--session`:** an **independent session**, for example one Victor asked you to start in another folder or for another project. It shows as its own session, marked "started by" you.
 - **Neither flag** means `auto`: a spawn into your folder or a subfolder of it counts as a worker, anything else as a session. Pass the flag when you know.
 - **Forks:** a session-stripper fork is neither. It stays in the same lineage, and sess shows the current fork.
-- Every spawn is recorded in `~/.claude/agent-chat/spawns/<name>.json`, with `spawned_by` and `role`. The new agent registers itself on agent-chat under `<name>`.
+- Spawns are recorded in `~/.claude/agent-chat/spawns/<child-session-id>.json`, with `spawned_by` and `role`. The new agent registers itself on agent-chat under `<name>`.
 - **Codex daemon threads** have no terminal. agent-chat delivers DMs to them with `codex queue` (an idle thread is woken). Victor opens them in sess, or with `codex resume <thread-id>`.
 - Use a window (`--tab`, `--pane`) only when Victor explicitly asks to watch a terminal.
 
@@ -64,9 +64,9 @@ sess park <session> [--notes | --no-notes] [--force] [--dry-run]
 2. **Notes.** sess sends the session a `[sess park]` message through its inbox. The session replies with PARK NOTES in a fixed shape between `<<<PARK NOTES>>>` and `<<<END PARK NOTES>>>`, then ends its turn. The notes are plain dialogue text, so they survive the strip.
 3. **Strip.** It runs `stripper strip-all --new-fork`: tool output, thinking and superseded attachments go, and every word of the dialogue stays. The fork must pass `verify` and contain the notes, or nothing else happens.
 4. **Stop.** It stops the old process: SIGTERM, or `claude stop` for background jobs. It refuses while the session is busy, or while background tasks it launched are still running, since stopping would kill them. `--force` overrides.
-5. **Record.** It marks the lineage parked in `~/.claude/sess/state.json` and saves the notes as `~/.claude/sess/cards/<lineage>.md`.
+5. **Record.** After the stop succeeds, sess marks the lineage parked in `~/.claude/sess/state.json` and saves the notes as `~/.claude/sess/cards/<lineage>.md`. A stop failure returns an error and leaves the verified fork on disk.
 
-Resume: `cd <project> && claude -r <fork-id>` (sess prints it). If the session was on agent-chat, its notes say to re-register under the same name. Until then, DMs to it are stored, not delivered.
+Resume with the command printed by sess. If the agent-chat `SessionStart` hook verifies the lineage and the original terminal or job, the name follows the fork automatically. When resuming into a new job or pane, re-register under the same name to pick up pending DMs.
 
 ## When YOU receive a `[sess park]` message
 Write the PARK NOTES exactly in the requested shape, as your reply. No tools, no advisor, no subagents. Then stop. Be concrete: numbers, IDs, file paths with lines, URLs, and the commands that re-create what only lived in tool output. Everything not written there is still in the original transcript, but nobody will read it unless the notes point to it.

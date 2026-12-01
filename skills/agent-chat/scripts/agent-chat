@@ -211,12 +211,17 @@ FMT_PLAIN='"[\(.ts | sub("T"; " ") | .[0:16])] \(.from)\(if .to != "*" then " �
 # deliver <name>: print unread addressed to <name> across all joined rooms; advance cursors
 deliver() {
   local name="$1" room f total cursor curfile chunk out=""
+  if [ -z "${DELIVER_PENDING:-}" ] && [ "$(reg_get "$name" delivery)" = codexd ]; then
+    python3 "$CODEXD_PY" read-mail "$BASE" "$name" "${HOOK_MAIL_BATCH:-0}"
+    return
+  fi
   while IFS= read -r room; do
     [ -n "$room" ] || continue
     f="$ROOMS/$room.jsonl"; [ -e "$f" ] || continue
     total=$(wc -l < "$f" | tr -d ' ')
     curfile="$CUR/$name@$room"
     cursor=$(cat "$curfile" 2>/dev/null || echo 0)
+    cursor="${cursor%%:*}"   # a name rebound from Codex may have a partly delivered line
     case "$cursor" in (*[!0-9]*|'') cursor=0;; esac
     [ "$total" -le "$cursor" ] && continue
     chunk=$(tail -n +"$((cursor + 1))" "$f" | $JQ -r --arg me "$name" --arg room "$room" "$FMT_ADDRESSED")
@@ -252,8 +257,13 @@ set_cursor_eof() { # name room
 # ---------- commands ----------
 
 cmd_register() {
-  local name="$1"
+  local name="$1" token=""
   [ -n "$name" ] || die "usage: agent-chat register <name>"
+  if [ "$#" -gt 1 ]; then
+    [ "$#" = 3 ] && [ "$2" = --spawn-token ] && [[ "$3" =~ ^[0-9a-fA-F-]{36}$ ]] ||
+      die "usage: agent-chat register <name> [--spawn-token <id>]"
+    token="$3"
+  fi
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' \
     || die "name must be short lowercase [a-z0-9_-], e.g. 'summarizer'"
   # identity: Claude Code exports CLAUDE_CODE_SESSION_ID, Codex exports
@@ -276,8 +286,12 @@ cmd_register() {
   # OpenCode running under its background service: mail is pushed into the
   # session through the server API (no hooks to pull it, no typing needed)
   if [ "$cli" = opencode ] && oc_service_run && oc_knows_session "$sid"; then delivery="api"; fi
-  # Codex thread with no TUI (spawned headless into the app-server daemon): mail is pushed with `codex queue`
-  if [ "$cli" = codex ] && [ "$tb" = none ] && python3 "$CODEXD_PY" known "$sid" 2>/dev/null; then delivery="codexd"; fi
+  # Daemon mail and terminal control are independent: attaching a TUI does not
+  # take the thread out of the daemon, and closing that TUI must not break DMs.
+  if [ "$cli" = codex ] && { python3 "$CODEXD_PY" known "$sid" 2>/dev/null ||
+      { [ "$(reg_get "$name" session_id)" = "$sid" ] && [ "$(reg_get "$name" delivery)" = codexd ]; }; }; then
+    delivery="codexd"
+  fi
   # OpenCode's TUI hands its own environment to the session it shows; a session
   # nobody opened in a TUI still has the service's, which names an unrelated
   # terminal — only keep it if an opencode really runs there
@@ -311,6 +325,10 @@ cmd_register() {
   case "$cli" in
     codex|claude) [ "$tb" = none ] || set_term "$name" "$tb" "$ta" "$tsrc" "$sid" || return 1;;
   esac
+  if [ -n "$token" ] && [ "$cli" != unknown ]; then
+    claim_spawn "$token" "$name" "$sid" "$cli" ||
+      echo "agent-chat: no pending spawn relationship for this registration" >&2
+  fi
   case "$tb" in
     none)
       if [ "$delivery" = codexd ]; then
@@ -404,8 +422,10 @@ cmd_send() {
       # non-member can still wake it (it'll read the room when it joins)
       { [ "$to" = "*" ] || [ "$nudge" = 0 ]; } && continue
     fi
-    # push-delivered agents (OpenCode) have no hooks to pull mail with, so every
-    # message for them — passive room posts too — is handed to their session now
+    # An attached Codex TUI can use hooks and the usual guarded terminal wake.
+    # Without a current pane, use the daemon recorded at registration.
+    if [ "$dl" = codexd ] && codex_locate "$(reg_get "$name" session_id)" >/dev/null; then dl=""; fi
+    # OpenCode and headless Codex receive passive room posts via push, too.
     if [ "$dl" = api ] || [ "$dl" = codexd ]; then
       st=$(agent_state "$name"); state="${st%%$'\t'*}"; src="${st#*$'\t'}"
       case "$state" in
@@ -770,28 +790,10 @@ oc_push() {
   rm -f "$pend"; rmdir "$lock" 2>/dev/null; return 2
 }
 
-# cx_push <name> <wake:0|1> — the Codex-daemon twin of oc_push, for a Codex thread with no terminal
-# (delivery "codexd"): hand <name> everything unread through `codex queue`. wake=1 adds --resume, which
-# starts a turn if the thread is idle (or loads it when it isn't loaded); wake=0 only queues it for the
-# thread's next turn. rc 0 delivered · 1 nothing unread · 2 codex refused (cursors untouched)
+# cx_push <name> <wake:0|1> — queue unread mail in bounded batches.
+# rc 0 delivered · 1 nothing unread · 2 some mail remains unread
 cx_push() {
-  local name="$1" wake="$2" sid text pend lock="$CUR/.push-$1.lock" i=0
-  local -a extra=()
-  sid=$(reg_get "$name" session_id)
-  while ! mkdir "$lock" 2>/dev/null; do
-    i=$((i + 1)); [ "$i" -gt 50 ] && { rmdir "$lock" 2>/dev/null; i=0; }
-    sleep 0.1
-  done
-  pend=$(mktemp "${TMPDIR:-/tmp}/agent-chat.XXXXXX")
-  text=$(DELIVER_PENDING="$pend" deliver "$name")
-  if [ -z "$text" ]; then
-    commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 1
-  fi
-  [ "$wake" = 1 ] && extra=(--resume)
-  if codex queue --thread "$sid" --message "$(mail_payload "$name" "$text")" "${extra[@]}" >/dev/null 2>&1; then
-    commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 0
-  fi
-  rm -f "$pend"; rmdir "$lock" 2>/dev/null; return 2
+  python3 "$CODEXD_PY" mail "$BASE" "$1" "$(reg_get "$1" session_id)" "$2"
 }
 
 reg_get() { $JQ -r --arg k "$2" '.[$k] // empty' "$REG/$1.json" 2>/dev/null; } # name field
@@ -832,13 +834,14 @@ utc_epoch() { # "Thu Oct 22 04:38:03 2026" (UTC) -> unix seconds
 # cc_record <pid> -> pid<US>session<US>kind<US>job<US>status<US>waitingFor<US>socket<US>cwd
 # for a LIVE record; rc 1 when there is none or the pid now belongs to another process
 cc_record() {
-  local f="$CC_HOME/sessions/$1.json" row pid sid kind job st wf sock cwd started
+  local f="$CC_HOME/sessions/$1.json" row pid sid kind job st wf sock cwd started birth
   [ -f "$f" ] || return 1
   row=$($JQ -r '[.pid, .sessionId, (.kind // "interactive"), .jobId, .status, .waitingFor,
                  .messagingSocketPath, .cwd, .procStart] | map(. // "" | tostring) | join("\u001f")' "$f" 2>/dev/null) || return 1
   IFS="$US" read -r pid sid kind job st wf sock cwd started <<< "$row"
   [ "$pid" = "$1" ] && [ -n "$sid" ] && [ -n "$started" ] || return 1
-  [ "$(process_token "$pid")" = "$(utc_epoch "$started")" ] || return 1
+  birth=$(process_token "$pid") || return 1
+  [ "$birth" = "$(utc_epoch "$started")" ] || return 1
   printf '%s\n' "$pid$US$sid$US$kind$US$job$US$st$US$wf$US$sock$US$cwd"
 }
 
@@ -846,17 +849,21 @@ cc_field() { # record field-number (1 pid, 2 session, 3 kind, 4 job, 5 status, 6
   printf '%s' "$1" | cut -d"$US" -f"$2"
 }
 
-# cc_holder <session-id> -> the live record of the one process holding it;
-# rc 1 when none does, or when more than one claims it
-cc_holder() {
-  local f rec out="" n=0
+# cc_holders <session-id> -> one line per verified live holder, including duplicates.
+cc_holders() {
+  local f rec
   [ -n "${1:-}" ] || return 1
-  for f in $(grep -l -F "\"$1\"" "$CC_HOME"/sessions/*.json 2>/dev/null); do
+  while IFS= read -r f; do
     rec=$(cc_record "$(basename "$f" .json)") || continue
-    [ "$(cc_field "$rec" 2)" = "$1" ] || continue
-    out="$rec"; n=$((n + 1))
-  done
-  [ "$n" = 1 ] || return 1
+    [ "$(cc_field "$rec" 2)" = "$1" ] && printf '%s\n' "$rec"
+  done < <(grep -l -F "\"$1\"" "$CC_HOME"/sessions/*.json 2>/dev/null)
+}
+
+# cc_holder <session-id> -> the one verified live holder; refuses ambiguity.
+cc_holder() {
+  local out
+  out=$(cc_holders "$1")
+  [ -n "$out" ] && [[ "$out" != *$'\n'* ]] || return 1
   printf '%s\n' "$out"
 }
 
@@ -1029,6 +1036,105 @@ saved_shell_proof() {
   [ -n "$oldpid" ] && ! same_process "$oldpid" "$oldbirth" || return 1
   shell_proof "$tb" "$ta" "$(reg_get "$name" term_tty)" \
     "$(reg_get "$name" term_shell_pid)" "$(reg_get "$name" term_shell_birth)"
+}
+
+# A fork may have copied older forkedFrom metadata. The stripper sidecar names
+# the immediate source; Claude's native forks carry it in the transcript.
+cc_fork_source() {
+  local source
+  source=$($JQ -r '.source // empty' "$1.stripper.json" 2>/dev/null)
+  case "$source" in *.jsonl) printf '%s\n' "${source##*/}" | sed 's/\.jsonl$//'; return;; esac
+  $JQ -Rnr --arg sid "$2" 'first(inputs | fromjson? | select(.sessionId == $sid)
+      | .forkedFrom.sessionId | strings | select(. != $sid))' "$1" 2>/dev/null
+}
+
+# SessionStart may follow a CLI restart or a session switch in the same CLI.
+# Require both lineage and current job/pane proof before changing a name.
+cc_rebind_fork() {
+  local sid="$1" path="$2" rec="$3" prior="$1" candidate entry name="" live i
+  local tb ta src proof tty="" pid="" born="" parent="" pb="" verified=""
+  case "$path" in "$CC_HOME"/projects/*/"$sid.jsonl") ;; *) return 1;; esac
+  for ((i=0; i<16; i++)); do
+    candidate=$(cc_fork_source "$path" "$prior")
+    [[ "$candidate" =~ ^[0-9a-fA-F-]{36}$ ]] && [ "$candidate" != "$sid" ] && [ "$candidate" != "$prior" ] || return 1
+    prior="$candidate"; path="${path%/*}/$prior.jsonl"
+    name=$($JQ -sr --arg sid "$prior" '[.[] | select(.session_id == $sid and (.cli // "claude") == "claude")
+      | .name] | if length == 1 then .[0] elif length > 1 then "-" else empty end' "$REG"/*.json 2>/dev/null)
+    [ "$name" != "-" ] || return 1
+    [ -z "$name" ] || break
+  done
+  [ -n "$name" ] || return 1
+  entry=$(cat "$REG/$name.json") || return 1
+  [ "$(cc_field "$rec" 2)" = "$sid" ] || return 1
+  tb=$(reg_get "$name" term_backend); ta=$(reg_get "$name" term_addr); src=$(reg_get "$name" term_src)
+  if cc_is_bg "$rec"; then
+    [ "$tb" = bg ] && [ "$ta" = "$(cc_field "$rec" 4)" ] || return 1
+    src="session-file"
+  else
+    [ "$(reg_get "$name" term_verified_session)" = "$prior" ] || return 1
+    proof=$(session_proof claude "$sid" "$tb" "$ta") || return 1
+    read -r tty pid born parent pb <<< "$proof"
+    [ "$pid" = "$(cc_field "$rec" 1)" ] &&
+      [ "$tty" = "$(reg_get "$name" term_tty)" ] &&
+      [ "$parent" = "$(reg_get "$name" term_shell_pid)" ] &&
+      [ "$pb" = "$(reg_get "$name" term_shell_birth)" ] || return 1
+    verified="$sid"
+  fi
+  live=$(cc_holder "$sid") && [ "$(cc_field "$rec" 1)" = "$(cc_field "$live" 1)" ] || return 1
+  [ -z "$(cc_holders "$prior")" ] && [ "$entry" = "$(cat "$REG/$name.json")" ] &&
+    ! resolve_name "$sid" >/dev/null || return 1
+  $JQ --arg old "$prior" --arg sid "$sid" --arg src "$src" --arg ib "$(cc_field "$rec" 7)" \
+    --arg tty "$tty" --arg pid "$pid" --arg birth "$born" --arg parent "$parent" --arg pb "$pb" --arg verified "$verified" \
+    'select(.session_id == $old) | .session_id = $sid | .term_src = $src
+     | .term_tty = $tty | .term_cli_pid = $pid | .term_cli_birth = $birth
+     | .term_shell_pid = $parent | .term_shell_birth = $pb | .term_verified_session = $verified
+     | if $ib == "" then del(.inbox) else .inbox = $ib end' \
+    <<< "$entry" > "$REG/$name.json.tmp.$$" || return 1
+  [ -s "$REG/$name.json.tmp.$$" ] && [ "$entry" = "$(cat "$REG/$name.json")" ] || return 1
+  mv "$REG/$name.json.tmp.$$" "$REG/$name.json" && printf '%s\n' "$name"
+}
+
+cc_start_rebind() {
+  local sid="$1" path="$2" mode="$3" p cmd birth
+  local matches
+  [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
+  if [ ! -f "$path" ]; then
+    # A switch across project directories can report the earlier project's path.
+    matches=("$CC_HOME"/projects/*/"$sid.jsonl")
+    [ "${#matches[@]}" = 1 ] && [ -f "${matches[0]}" ] || return 1
+    path="${matches[0]}"
+  fi
+  [ -n "$(cc_fork_source "$path" "$sid")" ] || return 1
+  while IFS=$'\t' read -r p _ cmd; do
+    case "$(cli_of_cmd "$cmd")" in claude) break;; codex|opencode) return 1;; esac
+    p=""
+  done <<< "$(ancestry)"
+  [ -n "$p" ] && birth=$(process_token "$p") || return 1
+  local rec
+  rec=$(cc_record "$p")
+  if [ "$(cc_field "$rec" 2)" = "$sid" ]; then
+    cc_rebind_fork "$sid" "$path" "$rec"
+    return
+  fi
+  # In-place /branch and /resume can wait for SessionStart before changing
+  # the PID file. Return from the hook and finish only if this PID switches.
+  ( cc_wait_rebind "$sid" "$path" "$mode" "$p" "$birth" </dev/null >/dev/null 2>&1 & )
+  return 1
+}
+
+cc_wait_rebind() {
+  local sid="$1" path="$2" mode="$3" p="$4" birth="$5" i rec name
+  for ((i=0; i<30; i++)); do
+    same_process "$p" "$birth" || return 1
+    rec=$(cc_record "$p")
+    if [ "$(cc_field "$rec" 2)" = "$sid" ]; then
+      name=$(cc_rebind_fork "$sid" "$path" "$rec") || return 1
+      stamp_status "$name" idle
+      [ -z "$mode" ] || printf '%s\n' "$mode" > "$STATUS/$name.mode"
+      return
+    fi
+    sleep 0.2
+  done
 }
 
 # resolve_term name -> backend addr. 2 means unlocated, 3 means pane closed.
@@ -1446,7 +1552,7 @@ agent_state() {
     fi
     printf '%s\n' "$st"; return
   fi
-  if [ "$(reg_get "$name" delivery)" = codexd ]; then
+  if [ "$(reg_get "$name" delivery)" = codexd ] && ! codex_locate "$(reg_get "$name" session_id)" >/dev/null; then
     python3 "$CODEXD_PY" state "$(reg_get "$name" session_id)" 2>/dev/null || printf 'offline\tcodexd helper failed\n'
     return
   fi
@@ -2003,11 +2109,11 @@ spawn_target() { # agent-name | iTerm session id | tmux pane id -> "backend addr
   echo "$term"
 }
 
-# record_spawn <name> <role> <cli> <dir> <placement> — who spawned whom, for session managers (sess):
-# $BASE/spawns/<name>.json. role "worker" (--worker) = helper for the spawner's own task (sess nests it under
+# spawn_record <name> <role> <cli> <dir> <placement> — who spawned whom, for session managers (sess).
+# role "worker" (--worker) = helper for the spawner's own task (sess nests it under
 # the spawner); "session" (--session) = an independent session the spawner started (shown on its own,
 # "started by"); "auto" (neither flag) = sess decides: same folder or a subfolder of the spawner's = worker.
-record_spawn() {
+spawn_record() {
   local absdir; absdir=$(cd "$4" 2>/dev/null && pwd -P) || absdir="$4"
   set -- "$1" "$2" "$3" "$absdir" "$5"
   # bookkeeping only: read the CLI's own identity variable directly (placement never depends on the caller,
@@ -2018,12 +2124,41 @@ record_spawn() {
   [ -n "${OPENCODE_SESSION_ID:-}" ] && { n=$((n + 1)); mycli=opencode; mysid="$OPENCODE_SESSION_ID"; }
   if [ "$n" != 1 ]; then mycli=""; mysid=""; fi
   [ -n "$mysid" ] && me=$($JQ -r --arg sid "$mysid" 'select(.session_id == $sid) | .name' "$REG"/*.json 2>/dev/null | head -n1)
-  mkdir -p "$BASE/spawns"
-  $JQ -n --arg n "$1" --arg role "$2" --arg cli "$3" --arg dir "$4" --arg place "$5" --arg ts "$(now)" \
+  $JQ -cn --arg n "$1" --arg role "$2" --arg cli "$3" --arg dir "$4" --arg place "$5" --arg ts "$(now)" \
         --arg by "$me" --arg bysid "$mysid" --arg bycli "$mycli" \
     '{name:$n, role:$role, explicit:($role != "auto"), cli:$cli, dir:$dir, placement:$place, at:$ts,
-      spawned_by:{name:$by, session_id:$bysid, cli:$bycli}}' > "$BASE/spawns/$1.json.tmp.$$" \
-    && mv "$BASE/spawns/$1.json.tmp.$$" "$BASE/spawns/$1.json"
+      spawned_by:{name:$by, session_id:$bysid, cli:$bycli}}'
+}
+
+publish_spawn() { # <spawn-record JSON> <actual child session-id> <actual CLI>
+  local sid="$2" file="$BASE/spawns/$2.json"
+  case "$sid" in ""|*[!A-Za-z0-9_-]*) return 1;; esac
+  mkdir -p "$BASE/spawns" &&
+    $JQ -e --arg sid "$sid" --arg cli "$3" '. + {session_id:$sid, cli:$cli}' <<< "$1" > "$file.tmp.$$" &&
+    mv "$file.tmp.$$" "$file"
+}
+
+# A TUI may not expose its session ID to the spawner. Hand the new agent a
+# one-time token to publish the record with its own ID when it registers.
+stage_spawn() {
+  local token
+  token=$(uuidgen) || return 1
+  mkdir -p "$BASE/spawn-pending" || return 1
+  printf '%s\n' "$1" > "$BASE/spawn-pending/$token.json" || return 1
+  printf '%s\n' "$token"
+}
+
+claim_spawn() {
+  local file="$BASE/spawn-pending/$1.json" record rc=1
+  mkdir "$file.lock" 2>/dev/null || return 1
+  if record=$(cat "$file" 2>/dev/null) &&
+      $JQ -e --arg name "$2" --arg cli "$4" '.name == $name and (.cli == $cli or .cli == "")' <<< "$record" >/dev/null &&
+      publish_spawn "$record" "$3" "$4"; then
+    rm -f "$file"
+    rc=0
+  fi
+  rmdir "$file.lock"
+  return "$rc"
 }
 
 cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
@@ -2032,9 +2167,10 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
     case "$1" in
       --worker) role="worker"; shift;;
       --session) role="session"; shift;;
-      --dir) dir="$2"; shift 2;;
-      --cmd) cmd="$2"; shift 2;;
-      --prompt) task="$2"; shift 2;;
+      --dir|--cmd|--prompt)
+        [ "$#" -ge 2 ] || die "spawn: $1 needs a value"
+        case "$1" in --dir) dir="$2";; --cmd) cmd="$2";; --prompt) task="$2";; esac
+        shift 2;;
       --tab) place="tab"; shift;;
       --pane) place="pane"; split="vertical"; shift;;
       --below) place="pane"; split="horizontal"; shift;;
@@ -2060,17 +2196,23 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
   [ -n "$cmd" ] || cmd=$(spawner_cmd)
   local cli; cli=$(cli_of_cmd "$cmd")
 
-  local kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name — then check in with: agent-chat read."
-  [ -n "$task" ] && kickoff="$kickoff Your task: $(printf '%s' "$task" | tr '\r\n' '  ')"
-
-  record_spawn "$name" "$role" "$cli" "$dir" "$place"
+  local record kickoff token="" instructions=""
+  record=$(spawn_record "$name" "$role" "$cli" "$dir" "$place") || die "spawn: couldn't prepare the spawn record"
+  if [ "$place" != bg ]; then
+    task=$(printf '%s' "$task" | tr '\r\n' '  ')
+  fi
+  [ -n "$task" ] && instructions=" Your task: $task"
 
   if [ "$place" = bg ] && [ "$cli" = codex ]; then
     # Codex: a thread in the app-server daemon — no window; mail reaches it through `codex queue`
-    local tid bypass=""
+    local tid bypass="" rc=0
+    kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name — then check in with: agent-chat read.$instructions"
     case " $cmd " in *" --dangerously-bypass-approvals-and-sandbox "*|*" --yolo "*) bypass="--bypass";; esac
-    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" $bypass "$kickoff") \
-      || die "spawn --bg: couldn't start a Codex daemon thread (is the daemon running? codex app-server daemon start)"
+    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" $bypass "$kickoff") || rc=$?
+    if [ -n "$tid" ]; then
+      publish_spawn "$record" "$tid" codex || echo "agent-chat: couldn't record spawn for $tid" >&2
+    fi
+    [ "$rc" = 0 ] || return "$rc"
     echo "Spawned '$name' as a Codex daemon thread $tid (dir: $dir) — no window; humans: codex resume $tid (or open it in sess)"
     echo "Kickoff sent as its first turn — it will register itself as '$name' (check: agent-chat who)"
     return 0
@@ -2079,8 +2221,14 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
     [ "$cli" = claude ] || die "spawn --bg starts a Claude Code background session or a Codex daemon thread; '$cmd' is neither"
     [ "$pretrust" = 0 ] || trust_dir claude "$dir" \
       || echo "agent-chat: WARNING: couldn't pre-trust $dir — a background session there may stall on the trust prompt" >&2
-    local job
+    local job sid
+    token=$(stage_spawn "$record") || die "spawn: couldn't stage the spawn record"
+    kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name --spawn-token $token — then check in with: agent-chat read.$instructions"
     job=$(bg_launch "$dir" "$cmd --bg -n $(sq "$name") $(sq "$kickoff")") || exit 1
+    sid=$(job_get "$job" sessionId)
+    if [ -n "$sid" ]; then
+      publish_spawn "$record" "$sid" claude || echo "agent-chat: couldn't record spawn for $sid" >&2
+    fi
     echo "Spawned '$name' as Claude Code background session $job (dir: $dir) — no window; humans: claude attach $job"
     echo "Launch: $cmd --bg -n $name"
     echo "Kickoff passed on the command line — it will register itself as '$name' (check: agent-chat who)"
@@ -2228,6 +2376,8 @@ APPLESCRIPT
     echo "agent-chat: WARNING: couldn't pre-trust $dir for $cli — a trust dialog may appear" >&2
   fi
 
+  token=$(stage_spawn "$record") || die "spawn: couldn't stage the spawn record"
+  kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name --spawn-token $token — then check in with: agent-chat read.$instructions"
   if [ "$argkick" = 1 ]; then term_type "$sb" "$sa" "$cmd $(sq "$kickoff")" >/dev/null || die "spawn: launch text failed"
   else term_type "$sb" "$sa" "$cmd" >/dev/null || die "spawn: launch text failed"; fi
   term_enter "$sb" "$sa" >/dev/null || die "spawn: launch Enter failed"
@@ -2835,25 +2985,32 @@ PY
 # ---------- hook mode ----------
 
 cmd_hook() {
-  local event="$1" input sid name text payload
+  local event="$1" input sid name text payload source transcript pmode
   input=$(cat)
   local files=("$REG"/*.json)
   [ -e "${files[0]}" ] || exit 0
   sid=$(printf '%s' "$input" | $JQ -r '.session_id // empty' 2>/dev/null)
   [ -n "$sid" ] || exit 0
-  name=$(resolve_name "$sid") || exit 0
-  local pmode; pmode=$(printf '%s' "$input" | $JQ -r '.permission_mode // empty' 2>/dev/null)
+  pmode=$(printf '%s' "$input" | $JQ -r '.permission_mode // empty' 2>/dev/null)
+  if ! name=$(resolve_name "$sid"); then
+    [ "$event" = SessionStart ] || exit 0
+    source=$(printf '%s' "$input" | $JQ -r '.source // empty')
+    case "$source" in resume|startup) ;; *) exit 0;; esac
+    transcript=$(printf '%s' "$input" | $JQ -r '.transcript_path // empty')
+    name=$(cc_start_rebind "$sid" "$transcript" "$pmode") || exit 0
+  fi
   [ -n "$pmode" ] && { mkdir -p "$STATUS"; printf '%s\n' "$pmode" > "$STATUS/$name.mode"; }
   # stamp coarse state from the event (fallback signal; the live title glyph is
   # primary). Runs BEFORE the no-mail early-exit so it always records.
   case "$event" in
     UserPromptSubmit|PostToolUse|PreToolUse) stamp_status "$name" busy;;
-    Stop|SubagentStop)                       stamp_status "$name" idle;;
+    Stop|SubagentStop|SessionStart)          stamp_status "$name" idle;;
     PermissionRequest)                       stamp_status "$name" waiting;;
     # (Notification is intentionally NOT mapped — it also fires on idle, so it
     #  would mislabel an idle agent as "waiting".)
   esac
-  text=$(deliver "$name")
+  case "$event" in Stop|UserPromptSubmit|PostToolUse) ;; *) exit 0;; esac
+  text=$(HOOK_MAIL_BATCH=1 deliver "$name")
   [ -n "$text" ] || exit 0
   payload=$(mail_payload "$name" "$text")
   case "$event" in

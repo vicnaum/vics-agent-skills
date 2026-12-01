@@ -5,14 +5,18 @@
                                    new daemon thread in D named N, first turn = PROMPT; prints the thread id
   codexd.py state <thread-id>      idle | busy | waiting | stopped | offline, TAB, detail
   codexd.py known <thread-id>      exit 0 if the daemon knows this thread
+  codexd.py mail <base> <name> <thread-id> <wake:0|1>
+  codexd.py read-mail <base> <name> <one-batch:0|1>
 
 The daemon (`codex app-server daemon version`) speaks JSON-RPC over WebSocket on a Unix socket. Messages to an
 existing thread go through `codex queue --thread <id> --message ... [--resume]` (agent-chat calls that itself).
 Stdlib only, on purpose: agent-chat must not depend on anything else.
 """
 import base64
+import fcntl
 import json
 import os
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -125,16 +129,22 @@ def cmd_start(args):
         params.update(approvalPolicy="never", sandbox="danger-full-access")
     if model:
         params["model"] = model
-    r = RPC()
-    tid = r.call("thread/start", params)["thread"]["id"]
+    try:
+        r = RPC()
+        tid = r.call("thread/start", params)["thread"]["id"]
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as e:
+        sys.exit(f"codexd: thread/start failed: {e}")
+    print(tid, flush=True)
     if name:
         try:
             r.call("thread/name/set", {"threadId": tid, "name": name})
-        except RuntimeError:
+        except (OSError, ValueError, RuntimeError):
             pass
     if prompt.strip():
-        r.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": prompt}]})
-    print(tid)
+        try:
+            r.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": prompt}]})
+        except (OSError, ValueError, RuntimeError) as e:
+            sys.exit(f"codexd: kickoff turn/start failed for thread {tid}: {e}\n  recover: codex resume {tid}")
 
 
 def thread_status(tid):
@@ -169,8 +179,110 @@ def cmd_known(args):
         sys.exit(1)
 
 
+# 16,000 Unicode code points plus the header fit below 64 KiB in UTF-8.
+# Even Linux's per-argument limit is larger, regardless of ARG_MAX.
+MAIL_BATCH_CHARS = 16_000
+
+
+def mail_records(base, name, rooms):
+    for room in rooms:
+        log = base / "rooms" / f"{room}.jsonl"
+        if not log.is_file():
+            continue
+        cursor = base / "cursors" / f"{name}@{room}"
+        try:
+            parts = cursor.read_text().strip().split(":", 1)
+            consumed, offset = int(parts[0]), int(parts[1]) if len(parts) == 2 else 0
+        except (FileNotFoundError, ValueError):
+            consumed, offset = 0, 0
+        with log.open(encoding="utf-8") as incoming:
+            for number, line in enumerate(incoming, 1):
+                if number <= consumed:
+                    continue
+                if not line.endswith("\n"):
+                    break  # an append is still in progress
+                item = ""
+                try:
+                    msg = json.loads(line)
+                    if msg["from"] != name and msg["to"] in ("*", name):
+                        stamp = msg["ts"].replace("T", " ", 1)[:16]
+                        address = " → you" if msg["to"] != "*" else ""
+                        item = f"[#{room}] [{stamp}] {msg['from']}{address}: {msg['msg']}\n"
+                except (KeyError, TypeError, ValueError):
+                    pass
+                yield cursor, number, item, offset
+                offset = 0
+
+
+def mail_batches(base, name, rooms):
+    text, moves = "", {}
+    for cursor, number, item, offset in mail_records(base, name, rooms):
+        item = item[offset:]
+        # Leave ordinary messages intact. Only split a record bigger than a batch.
+        if text and len(text) + len(item) > MAIL_BATCH_CHARS:
+            yield text, moves
+            text, moves = "", {}
+        while len(item) > MAIL_BATCH_CHARS:
+            offset += MAIL_BATCH_CHARS
+            yield item[:MAIL_BATCH_CHARS], {**moves, cursor: f"{number - 1}:{offset}"}
+            item, moves = item[MAIL_BATCH_CHARS:], {}
+        text += item
+        moves[cursor] = str(number)
+    if moves:
+        yield text, moves
+
+
+def commit_mail(moves):
+    for cursor, position in moves.items():
+        tmp = cursor.with_name(f".{cursor.name}.{os.getpid()}")
+        tmp.write_text(position + "\n")
+        tmp.replace(cursor)
+
+
+def cmd_mail(args, push):
+    base, name = Path(args[0]), args[1]
+    with (base / "cursors" / f".codex-{name}.lock").open("a") as lock:
+        # Pushes wait their turn. A hook fired during a push can leave the
+        # mailbox to the sender and pick up any remaining mail at its next event.
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if push else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        reg = json.loads((base / "registry" / f"{name}.json").read_text())
+        batches = iter(mail_batches(base, name, reg["rooms"]))
+        if not push:
+            for text, moves in batches:
+                print(text, end="", flush=True)
+                commit_mail(moves)
+                if text and args[2] == "1":
+                    break
+            return
+        tid, wake = args[2:]
+        if reg["session_id"] != tid:
+            sys.exit(2)
+        sent = False
+        batch = next(batches, None)
+        while batch:
+            text, moves = batch
+            batch = next(batches, None)
+            if text:
+                cmd = ["codex", "queue", "--thread", tid, "--message", f"📨 agent-chat ({name}):\n{text}"]
+                if wake == "1" and (batch is None or not batch[0]):
+                    cmd.append("--resume")
+                try:
+                    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    sys.exit(2)
+                if result.returncode:
+                    sys.exit(2)
+                sent = True
+            commit_mail(moves)
+        sys.exit(0 if sent else 1)
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 3 and not (len(sys.argv) >= 2 and sys.argv[1] == "start"):
         sys.exit(__doc__)
-    {"start": cmd_start, "state": cmd_state, "known": cmd_known}.get(
+    {"start": cmd_start, "state": cmd_state, "known": cmd_known,
+     "mail": lambda a: cmd_mail(a, push=True), "read-mail": lambda a: cmd_mail(a, push=False)}.get(
         sys.argv[1], lambda a: sys.exit(__doc__))(sys.argv[2:])

@@ -66,7 +66,7 @@ Every agent is automatically a member of two rooms: its **project room** — der
 
 ## Identity and continuity
 
-Identity is the **name**, not the session. Re-registering an existing name from a different session **silently rebinds** it: read cursors and room memberships are kept, and no join announcement is posted — other agents cannot tell the transition happened. This is the continuity mechanism for session forks, strips + respawns, and "fresh session continues the old one's work" handoffs. Only a genuinely new name gets a "joined" announcement in its project room. (In-place strips don't even need this — the session id is unchanged — but re-registering is harmless and always safe after any restart.)
+Re-registering an existing name from a different session silently rebinds it and keeps its read cursors and room memberships. Claude Code's `SessionStart` hook also rebinds a fork automatically when its transcript or stripper sidecar links it to the registered session and it resumes in the same verified terminal or background job. The previous session must have no live holder. For a handoff to a different pane or job, explicitly register under the same name.
 
 ## Claude Code background sessions
 
@@ -80,7 +80,7 @@ agent-chat handles these through Claude Code's own records rather than a pane: `
 - `spawn --bg` starts a new agent this way. `respawn` on a background agent stops its job and starts a fresh background session with the job's saved options.
 - `spawn --bg --cmd codex` starts a **Codex app-server daemon thread** instead: no terminal, named `<name>`, with the kickoff as its first turn. `--dangerously-bypass-approvals-and-sandbox` (or `--yolo`) in `--cmd` maps to approval `never` and sandbox `danger-full-access`. When it registers, it gets `delivery: codexd`: `send` pushes its mail with `codex queue --thread <id> [--resume]` (a DM wakes an idle or unloaded thread), and `status` reads the thread's state from the daemon (`codexd.py`). Watch it with `codex resume <thread-id>` or in sess.
 
-**Who spawned whom.** Every `spawn` writes `~/.claude/agent-chat/spawns/<name>.json` with `{role, cli, dir, placement, at, spawned_by:{name, session_id, cli}}`. Pass **`--worker`** when the new agent is a helper for your own task; sess (Victor's session manager) nests workers under their spawner. Pass **`--session`** for an independent session you started (e.g. one Victor asked for in another folder), shown on its own as "started by" you. With neither flag the role is `auto`: sess treats a spawn into your folder or a subfolder of it as a worker, anything else as a session.
+**Who spawned whom.** `spawn` writes `~/.claude/agent-chat/spawns/<child-session-id>.json` once the child ID is known. The record includes `session_id`, `role`, and `spawned_by:{name, session_id, cli}`. When the launcher can't get the child ID directly, the kickoff passes a one-time registration token. Pass **`--worker`** to nest a helper under you in sess. Pass **`--session`** for an independent session shown as “started by” you. The default `auto` treats children in your folder or its subfolders as workers.
 
 ## Terminal backends
 
@@ -203,10 +203,11 @@ Terminal-typing gotcha (why this works): TUIs like Claude Code run with **bracke
    ln -sf <skill-dir>/scripts/agent-chat ~/.claude/agent-chat/agent-chat
    ln -sf ~/.claude/agent-chat/agent-chat ~/bin/agent-chat   # or any PATH dir
    ```
-2. Add the three hooks to `~/.claude/settings.json` (merge into existing `hooks`):
+2. Merge these Claude Code hooks into `~/.claude/settings.json`:
    ```json
    {
      "hooks": {
+       "SessionStart": [{"matcher": "startup|resume", "hooks": [{"type": "command", "command": "~/.claude/agent-chat/agent-chat hook SessionStart", "timeout": 10}]}],
        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "~/.claude/agent-chat/agent-chat hook UserPromptSubmit", "timeout": 10}]}],
        "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "~/.claude/agent-chat/agent-chat hook PostToolUse", "timeout": 10}]}],
        "Stop": [{"hooks": [{"type": "command", "command": "~/.claude/agent-chat/agent-chat hook Stop", "timeout": 10}]}],
@@ -214,7 +215,7 @@ Terminal-typing gotcha (why this works): TUIs like Claude Code run with **bracke
      }
    }
    ```
-   (`PermissionRequest` is optional — only needed for the `waiting` status; the other three cover delivery and busy/idle.)
+   Existing installations can add just the `SessionStart` entry for fork continuity. `PermissionRequest` supplies the optional `waiting` status.
 3. Requires `jq`, plus iTerm2 (nudge/spawn need Automation permission for osascript→iTerm2, granted on first use) and/or tmux (headless boxes need only tmux). Running sessions pick hooks up only after a restart or `/hooks` review. OpenCode agents need none of the hook setup — only `opencode` (v2) on PATH; see the OpenCode section.
 
 ## OpenAI Codex agents (cross-CLI chat)
@@ -232,6 +233,8 @@ agent-chat setup-codex --title-id
 ```
 
 Restart the affected TUI to load that setting, then register. Mail delivery through hooks works even without a terminal binding. Repeating registration alone cannot prove a pane.
+
+Threads known to the Codex daemon keep their queue delivery setting across TUI attachments. When no current pane is available, agent-chat queues unread mail in bounded batches and asks the daemon to wake the thread after enqueueing a DM.
 
 The resolver requires exactly one reachable Codex TUI whose current title identifies the thread. Normal truncated UUIDv7 titles are supported; ambiguous matches are refused. A TUI's original `codex resume <id>` arguments, an old `register` line, process start time, spawn hints and previously cached bindings cannot prove its current thread after `/new`, `/resume` or a pane move. These hints are no longer used. If current evidence disappears, terminal control stops and watch reports `unlocated`.
 
@@ -257,7 +260,7 @@ Limits:
 
 ## Related
 
-- `respawn` skill — restart a session's CLI after a session-stripper strip. An in-place strip keeps the session id (registration survives untouched); after a forked strip, re-register the same name to rebind silently.
+- `respawn` skill — restart a session's CLI after a session-stripper strip. An in-place strip keeps the session ID. A fork can rebind the name through the Claude `SessionStart` hook.
 
 ## Validation
 
