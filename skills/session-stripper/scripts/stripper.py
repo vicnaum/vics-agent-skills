@@ -163,7 +163,7 @@ def _prepare_target(args, operation: str, default_mode: str = "fork"):
     if not in_place:
         args.no_backup = True
         state = read_state(target)
-        if state and state.get("source") and is_untouched(target, state):
+        if state and state.get("source") and is_untouched(target, state) and not getattr(args, "new_fork", False):
             # A stripper fork nobody has resumed: chain this pass onto it.
             args._pt_source = state["source"]
             args._calibration = _calibration_of(state["source"]) or state.get("calibration")

@@ -53,14 +53,18 @@
 #   agent-chat key <name> <key...>          send keys/shortcuts: escape (stop current work), enter,
 #                                           ctrl-c, tab, shift-tab, up/down/left/right, ctrl-b/o/r/t/v...
 #                                           e.g. remote slash command: type <n> "/compact" + key <n> enter
-#   agent-chat spawn <name> [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
+#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
 #                                           launch a NEW agent: new iTerm window, --tab = tab in your window,
 #                                           --pane = split next to you, --below = split under you,
 #                                           --of <agent|pane-id> = split that pane instead of yours
 #                                           (or tmux with --tmux / headless); pre-trusts --dir for
 #                                           claude/codex first (--no-trust skips),
-#                                           --bg = Claude Code background session (no window at all),
-#                                           reusing this session CLI flags; it registers itself as <name>
+#                                           --bg = no window at all: a Claude Code background session, or
+#                                           (with --cmd "codex ...") a Codex app-server daemon thread,
+#                                           reusing this session CLI flags; it registers itself as <name>.
+#                                           --worker = a helper for YOUR task, --session = an independent
+#                                           session you started; neither = auto (same folder/subfolder = worker).
+#                                           Every spawn records who spawned it ($BASE/spawns/<name>.json)
 #   agent-chat respawn <name> [--prompt "task"] [--report-to <name>] [--dry-run] [--no-wait]
 #                       [--force-busy] [--ignore-cooldown] [--cmd "codex ..."]
 #                                           replace a tripped/dead codex|claude agent IN PLACE: kill its CLI
@@ -272,6 +276,8 @@ cmd_register() {
   # OpenCode running under its background service: mail is pushed into the
   # session through the server API (no hooks to pull it, no typing needed)
   if [ "$cli" = opencode ] && oc_service_run && oc_knows_session "$sid"; then delivery="api"; fi
+  # Codex thread with no TUI (spawned headless into the app-server daemon): mail is pushed with `codex queue`
+  if [ "$cli" = codex ] && [ "$tb" = none ] && python3 "$CODEXD_PY" known "$sid" 2>/dev/null; then delivery="codexd"; fi
   # OpenCode's TUI hands its own environment to the session it shows; a session
   # nobody opened in a TUI still has the service's, which names an unrelated
   # terminal — only keep it if an opencode really runs there
@@ -307,7 +313,9 @@ cmd_register() {
   esac
   case "$tb" in
     none)
-      if [ "$cli" = codex ]; then
+      if [ "$delivery" = codexd ]; then
+        echo "Codex daemon thread (no terminal): peers' mail is pushed into this thread with 'codex queue' (idle threads are woken); nobody can type into or watch a pane."
+      elif [ "$cli" = codex ]; then
         echo "Registered for mail, but no unique current Codex thread title identifies this pane. Run 'agent-chat setup-codex --title-id', then restart this TUI and register again. Repeating registration alone cannot prove the current thread; terminal control is disabled until it can be identified." >&2
       elif [ "$delivery" = api ]; then
         echo "Mail delivery: OpenCode server API (no iTerm/tmux terminal found, so peers can't watch or drive this session — messages and wake-ups still arrive)."
@@ -398,13 +406,22 @@ cmd_send() {
     fi
     # push-delivered agents (OpenCode) have no hooks to pull mail with, so every
     # message for them — passive room posts too — is handed to their session now
-    if [ "$dl" = api ]; then
+    if [ "$dl" = api ] || [ "$dl" = codexd ]; then
       st=$(agent_state "$name"); state="${st%%$'\t'*}"; src="${st#*$'\t'}"
       case "$state" in
         dead|offline)
           [ "$nudge" = 1 ] && echo "  → $name is $state ($src) — message stored; it'll be delivered when that session is open again"
           continue;;
       esac
+      if [ "$dl" = codexd ]; then
+        # passive room posts are only queued; a DM (nudge) also wakes an idle or unloaded thread
+        cx_push "$name" "$nudge"; rc=$?
+        case "$rc" in
+          0) [ "$nudge" = 1 ] && echo "  → $name ($state, Codex daemon thread) — pushed with codex queue$([ "$state" = busy ] && echo ', it sees it after its current turn')"; continue;;
+          1) [ "$nudge" = 1 ] && echo "  → $name has nothing unread from this (is it a member of #$room?)"; continue;;
+          *) [ "$nudge" = 1 ] && echo "  → $name: codex queue failed — message stored; it sees it when its hooks next run" >&2; continue;;
+        esac
+      fi
       oc_push "$name" "$nudge"; rc=$?
       case "$rc" in
         0) if [ "$nudge" = 1 ]; then
@@ -748,6 +765,30 @@ oc_push() {
   body=$($JQ -cn --arg t "$(mail_payload "$name" "$text")" --argjson r "$resume" \
     '{text:$t, description:"agent-chat", delivery:"steer", resume:$r}')
   if oc_api session.synthetic --param "sessionID=$sid" -d "$body" | $JQ -e '.data.id' >/dev/null 2>&1; then
+    commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 0
+  fi
+  rm -f "$pend"; rmdir "$lock" 2>/dev/null; return 2
+}
+
+# cx_push <name> <wake:0|1> — the Codex-daemon twin of oc_push, for a Codex thread with no terminal
+# (delivery "codexd"): hand <name> everything unread through `codex queue`. wake=1 adds --resume, which
+# starts a turn if the thread is idle (or loads it when it isn't loaded); wake=0 only queues it for the
+# thread's next turn. rc 0 delivered · 1 nothing unread · 2 codex refused (cursors untouched)
+cx_push() {
+  local name="$1" wake="$2" sid text pend lock="$CUR/.push-$1.lock" i=0
+  local -a extra=()
+  sid=$(reg_get "$name" session_id)
+  while ! mkdir "$lock" 2>/dev/null; do
+    i=$((i + 1)); [ "$i" -gt 50 ] && { rmdir "$lock" 2>/dev/null; i=0; }
+    sleep 0.1
+  done
+  pend=$(mktemp "${TMPDIR:-/tmp}/agent-chat.XXXXXX")
+  text=$(DELIVER_PENDING="$pend" deliver "$name")
+  if [ -z "$text" ]; then
+    commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 1
+  fi
+  [ "$wake" = 1 ] && extra=(--resume)
+  if codex queue --thread "$sid" --message "$(mail_payload "$name" "$text")" "${extra[@]}" >/dev/null 2>&1; then
     commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 0
   fi
   rm -f "$pend"; rmdir "$lock" 2>/dev/null; return 2
@@ -1369,6 +1410,7 @@ screen_bg_shell_idle() {
 # there, only status "shell" (never "busy") with a transcript whose last turn
 # has ENDED (final assistant reply, nothing after it) counts as idle.
 KEEPALIVE_PY="$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/keepalive.py"
+CODEXD_PY="$(dirname "$KEEPALIVE_PY")/codexd.py"   # Codex app-server daemon: headless threads, their state
 cc_bg_shell_idle() {
   local term tb ta scr shells tr
   if cc_is_bg "$2"; then
@@ -1403,6 +1445,10 @@ agent_state() {
       printf 'idle\tbg shell — %s\n' "$why"; return
     fi
     printf '%s\n' "$st"; return
+  fi
+  if [ "$(reg_get "$name" delivery)" = codexd ]; then
+    python3 "$CODEXD_PY" state "$(reg_get "$name" session_id)" 2>/dev/null || printf 'offline\tcodexd helper failed\n'
+    return
   fi
   if [ "$(reg_get "$name" term_backend)" = bg ]; then
     ta=$(reg_get "$name" term_addr)
@@ -1957,10 +2003,35 @@ spawn_target() { # agent-name | iTerm session id | tmux pane id -> "backend addr
   echo "$term"
 }
 
+# record_spawn <name> <role> <cli> <dir> <placement> — who spawned whom, for session managers (sess):
+# $BASE/spawns/<name>.json. role "worker" (--worker) = helper for the spawner's own task (sess nests it under
+# the spawner); "session" (--session) = an independent session the spawner started (shown on its own,
+# "started by"); "auto" (neither flag) = sess decides: same folder or a subfolder of the spawner's = worker.
+record_spawn() {
+  local absdir; absdir=$(cd "$4" 2>/dev/null && pwd -P) || absdir="$4"
+  set -- "$1" "$2" "$3" "$absdir" "$5"
+  # bookkeeping only: read the CLI's own identity variable directly (placement never depends on the caller,
+  # so no self_identity/ancestry here); with zero or several set, the spawner stays anonymous
+  local me="" mysid="" mycli="" n=0
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && { n=$((n + 1)); mycli=claude; mysid="$CLAUDE_CODE_SESSION_ID"; }
+  [ -n "${CODEX_THREAD_ID:-}" ] && { n=$((n + 1)); mycli=codex; mysid="$CODEX_THREAD_ID"; }
+  [ -n "${OPENCODE_SESSION_ID:-}" ] && { n=$((n + 1)); mycli=opencode; mysid="$OPENCODE_SESSION_ID"; }
+  if [ "$n" != 1 ]; then mycli=""; mysid=""; fi
+  [ -n "$mysid" ] && me=$($JQ -r --arg sid "$mysid" 'select(.session_id == $sid) | .name' "$REG"/*.json 2>/dev/null | head -n1)
+  mkdir -p "$BASE/spawns"
+  $JQ -n --arg n "$1" --arg role "$2" --arg cli "$3" --arg dir "$4" --arg place "$5" --arg ts "$(now)" \
+        --arg by "$me" --arg bysid "$mysid" --arg bycli "$mycli" \
+    '{name:$n, role:$role, explicit:($role != "auto"), cli:$cli, dir:$dir, placement:$place, at:$ts,
+      spawned_by:{name:$by, session_id:$bysid, cli:$bycli}}' > "$BASE/spawns/$1.json.tmp.$$" \
+    && mv "$BASE/spawns/$1.json.tmp.$$" "$BASE/spawns/$1.json"
+}
+
 cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
-  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1
+  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto"
   while [ $# -gt 0 ]; do
     case "$1" in
+      --worker) role="worker"; shift;;
+      --session) role="session"; shift;;
       --dir) dir="$2"; shift 2;;
       --cmd) cmd="$2"; shift 2;;
       --prompt) task="$2"; shift 2;;
@@ -1975,7 +2046,7 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       *) [ -n "$name" ] && die "spawn: one name only"; name="$1"; shift;;
     esac
   done
-  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust]'
+  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust]'
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || die "invalid agent name '$name'"
   [ -d "$dir" ] || die "no such directory: $dir"
   [ "$place" != bg ] || [ "$force_tmux" = 0 ] || die "spawn: --bg and --tmux are different placements — pick one"
@@ -1992,8 +2063,20 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
   local kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name — then check in with: agent-chat read."
   [ -n "$task" ] && kickoff="$kickoff Your task: $(printf '%s' "$task" | tr '\r\n' '  ')"
 
+  record_spawn "$name" "$role" "$cli" "$dir" "$place"
+
+  if [ "$place" = bg ] && [ "$cli" = codex ]; then
+    # Codex: a thread in the app-server daemon — no window; mail reaches it through `codex queue`
+    local tid bypass=""
+    case " $cmd " in *" --dangerously-bypass-approvals-and-sandbox "*|*" --yolo "*) bypass="--bypass";; esac
+    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" $bypass "$kickoff") \
+      || die "spawn --bg: couldn't start a Codex daemon thread (is the daemon running? codex app-server daemon start)"
+    echo "Spawned '$name' as a Codex daemon thread $tid (dir: $dir) — no window; humans: codex resume $tid (or open it in sess)"
+    echo "Kickoff sent as its first turn — it will register itself as '$name' (check: agent-chat who)"
+    return 0
+  fi
   if [ "$place" = bg ]; then
-    [ "$cli" = claude ] || die "spawn --bg starts a Claude Code background session; '$cmd' isn't claude"
+    [ "$cli" = claude ] || die "spawn --bg starts a Claude Code background session or a Codex daemon thread; '$cmd' is neither"
     [ "$pretrust" = 0 ] || trust_dir claude "$dir" \
       || echo "agent-chat: WARNING: couldn't pre-trust $dir — a background session there may stall on the trust prompt" >&2
     local job

@@ -31,7 +31,7 @@ agent-chat type <name> "text"    # type into that agent's input box WITHOUT subm
 agent-chat screen <name> [N]     # live snapshot of that agent's visible terminal
 agent-chat key <name> <key...>   # send keys: escape enter ctrl-c ctrl-d ctrl-b ctrl-o ctrl-r
                                  # ctrl-t ctrl-v tab shift-tab up down left right space backspace
-agent-chat spawn <name> [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg]
+agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg]
                  [--of <agent|pane-id>] [--tmux] [--no-trust]
                                  # launch a NEW agent — new iTerm window (default), a new tab
                                  # in your window (--tab), a split pane next to you (--pane)
@@ -78,6 +78,9 @@ agent-chat handles these through Claude Code's own records rather than a pane: `
 - `status` reads Claude Code's own `busy`/`idle`/`waiting`. A background agent with no live worker is `stopped`: resumable with `claude attach <job>`, never auto-respawned by `watch`.
 - `send`/`nudge` wake it through its inbox socket. `type`/`key` refuse, because there is nothing to type into. `screen` prints the job's state, what it needs and its last reply.
 - `spawn --bg` starts a new agent this way. `respawn` on a background agent stops its job and starts a fresh background session with the job's saved options.
+- `spawn --bg --cmd codex` starts a **Codex app-server daemon thread** instead: no terminal, named `<name>`, with the kickoff as its first turn. `--dangerously-bypass-approvals-and-sandbox` (or `--yolo`) in `--cmd` maps to approval `never` and sandbox `danger-full-access`. When it registers, it gets `delivery: codexd`: `send` pushes its mail with `codex queue --thread <id> [--resume]` (a DM wakes an idle or unloaded thread), and `status` reads the thread's state from the daemon (`codexd.py`). Watch it with `codex resume <thread-id>` or in sess.
+
+**Who spawned whom.** Every `spawn` writes `~/.claude/agent-chat/spawns/<name>.json` with `{role, cli, dir, placement, at, spawned_by:{name, session_id, cli}}`. Pass **`--worker`** when the new agent is a helper for your own task; sess (Victor's session manager) nests workers under their spawner. Pass **`--session`** for an independent session you started (e.g. one Victor asked for in another folder), shown on its own as "started by" you. With neither flag the role is `auto`: sess treats a spawn into your folder or a subfolder of it as a worker, anything else as a session.
 
 ## Terminal backends
 

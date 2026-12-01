@@ -12,6 +12,10 @@ fi
 
 eval "$(printf '%s' "$input" | jq -r '@sh "model=\(.model.display_name // "Claude") used=\(.context_window.total_input_tokens // 0) size=\(.context_window.context_window_size // 200000) effort=\(.effort.level // "") weekly_raw=\(.rate_limits.seven_day.used_percentage // "") resets_at=\(.rate_limits.seven_day.resets_at // "") weekly=\((.rate_limits.seven_day.used_percentage // null) | if . then (. + 0.5 | floor) else "" end)"')"
 
+# optional: a snapshot per session for session managers such as sess (context window, model, effort, plan limits)
+{ ssid=$(printf '%s' "$input" | jq -r '.session_id // empty'); sd="$HOME/.claude/sess/status"
+  [ -n "$ssid" ] && mkdir -p "$sd" && printf '%s' "$input" | jq -c '{sid: .session_id, model: .model.display_name, model_id: .model.id, effort: .effort.level, used: .context_window.total_input_tokens, size: .context_window.context_window_size, rate_limits, ts: now}' > "$sd/.$ssid.tmp" && mv "$sd/.$ssid.tmp" "$sd/$ssid.json"; } 2>/dev/null
+
 RESET=$'\033[0m'; DIM=$'\033[2m'
 MAGENTA=$'\033[35m'
 

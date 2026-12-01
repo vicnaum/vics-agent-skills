@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""codexd: agent-chat's door to the Codex app-server daemon (no terminal involved).
+
+  codexd.py start --dir D --name N [--bypass] [--model M] [--prompt-file F] [PROMPT]
+                                   new daemon thread in D named N, first turn = PROMPT; prints the thread id
+  codexd.py state <thread-id>      idle | busy | waiting | stopped | offline, TAB, detail
+  codexd.py known <thread-id>      exit 0 if the daemon knows this thread
+
+The daemon (`codex app-server daemon version`) speaks JSON-RPC over WebSocket on a Unix socket. Messages to an
+existing thread go through `codex queue --thread <id> --message ... [--resume]` (agent-chat calls that itself).
+Stdlib only, on purpose: agent-chat must not depend on anything else.
+"""
+import base64
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+
+def sock_path():
+    out = subprocess.run(["codex", "app-server", "daemon", "version"], capture_output=True, text=True,
+                         timeout=20).stdout
+    info = json.loads(out or "{}")
+    if info.get("status") != "running":
+        raise RuntimeError("the Codex app-server daemon isn't running (start: codex app-server daemon start)")
+    return info["socketPath"]
+
+
+class RPC:
+    def __init__(self):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(60)
+        self.s.connect(sock_path())
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall((f"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += self.s.recv(4096)
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError("daemon refused the websocket upgrade")
+        self.n = 0
+        self.call("initialize", {"clientInfo": {"name": "agent-chat", "version": "1"}})
+        self._send({"jsonrpc": "2.0", "method": "initialized"})
+
+    def _recv(self, n):
+        while len(self.buf) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise RuntimeError("daemon closed the connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        n = len(data)
+        hdr = bytearray([0x81])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.s.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _frame(self):
+        parts = []
+        while True:
+            b1, b2 = self._recv(2)
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv(8))[0]
+            payload = self._recv(n)
+            op = b1 & 0x0F
+            if op in (0x9, 0xA):
+                continue
+            if op == 0x8:
+                raise RuntimeError("daemon closed the connection")
+            parts.append(payload)
+            if b1 & 0x80:
+                return json.loads(b"".join(parts))
+
+    def call(self, method, params):
+        self.n += 1
+        rid = self.n
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        while True:
+            msg = self._frame()
+            if msg.get("id") == rid and ("result" in msg or "error" in msg):
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error'].get('message', msg['error'])}")
+                return msg["result"]
+            if "id" in msg and "method" in msg:     # a server request meant for interactive clients: decline it
+                self._send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not handled"}})
+
+
+def cmd_start(args):
+    d, name, bypass, model, prompt = None, None, False, None, ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--dir":
+            d = args[i + 1]; i += 2
+        elif a == "--name":
+            name = args[i + 1]; i += 2
+        elif a == "--model":
+            model = args[i + 1]; i += 2
+        elif a == "--bypass":
+            bypass = True; i += 1
+        elif a == "--prompt-file":
+            prompt = open(args[i + 1]).read(); i += 2
+        else:
+            prompt = a; i += 1
+    if not d or not os.path.isdir(d):
+        sys.exit(f"codexd: no such directory: {d}")
+    params = {"cwd": os.path.realpath(d), "serviceName": "agent-chat"}
+    if bypass:
+        params.update(approvalPolicy="never", sandbox="danger-full-access")
+    if model:
+        params["model"] = model
+    r = RPC()
+    tid = r.call("thread/start", params)["thread"]["id"]
+    if name:
+        try:
+            r.call("thread/name/set", {"threadId": tid, "name": name})
+        except RuntimeError:
+            pass
+    if prompt.strip():
+        r.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": prompt}]})
+    print(tid)
+
+
+def thread_status(tid):
+    t = RPC().call("thread/read", {"threadId": tid, "includeTurns": False})["thread"]
+    return t.get("status") or {}
+
+
+def cmd_state(args):
+    try:
+        st = thread_status(args[0])
+    except RuntimeError as e:
+        print(f"offline\t{e}")
+        return
+    typ, flags = st.get("type"), st.get("activeFlags") or []
+    if typ == "active":
+        if any("waiting" in f.lower() for f in flags):
+            print(f"waiting\tcodex daemon: {', '.join(flags)}")
+        else:
+            print("busy\tcodex daemon")
+    elif typ == "idle":
+        print("idle\tcodex daemon")
+    elif typ == "notLoaded":
+        print("stopped\tcodex daemon: thread not loaded (a message with --resume wakes it)")
+    else:
+        print(f"offline\tcodex daemon: {typ}")
+
+
+def cmd_known(args):
+    try:
+        thread_status(args[0])
+    except Exception:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 and not (len(sys.argv) >= 2 and sys.argv[1] == "start"):
+        sys.exit(__doc__)
+    {"start": cmd_start, "state": cmd_state, "known": cmd_known}.get(
+        sys.argv[1], lambda a: sys.exit(__doc__))(sys.argv[2:])
