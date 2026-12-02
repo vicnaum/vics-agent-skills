@@ -26,6 +26,7 @@ One pass (launchd runs it every 5 min; passes never overlap):
   After CHECK_AFTER_H hours of waiting the pass sends one CHECK instead: look at the work (tools allowed) and
   end with "KEEPALIVE: <N>h" (keep waiting N more hours: a long planned run, Victor's reply in the morning)
   or "KEEPALIVE: stop". No answer = no more pings until the session does real work again.
+  For an active hold, each skip reason is logged once per API request, even if the worker has disappeared.
 
 Usage: keepalive.py [--dry-run] [--any-age] [--verbose]
        keepalive.py hold <session> [hours] | release <session> | holds
@@ -57,6 +58,9 @@ LABEL = "com.agent-chat.keepalive"
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
 MARKER = "[agent-chat keepalive]"
 CHECK_TAG = "CHECK:"
+CACHE_EXPIRED = "cache likely expired - a ping would re-write it"
+NO_HOLDER = "no live process holds this session"
+MULTIPLE_HOLDERS = "multiple live processes claim this session"
 
 CFG = {
     "WINDOW_MIN": 45,      # ping when the last request was sent this many minutes ago...
@@ -98,7 +102,8 @@ def parse_ts(s):
 
 def read_json(path, default):
     try:
-        return json.load(open(path))
+        with open(path) as f:
+            return json.load(f)
     except (OSError, ValueError):
         return default
 
@@ -127,7 +132,7 @@ def decide(*, status, age_min, ctx, stripped, pending, idle_h, reply=None, check
     if status not in ("idle", "shell"):
         return "skip", f"status {status}"
     if holders != 1:
-        return "skip", f"{holders} live processes claim this session"
+        return "skip", MULTIPLE_HOLDERS if holders else NO_HOLDER
     if age_min is None:
         return "skip", "no API request on record"
     if stripped:
@@ -141,13 +146,18 @@ def decide(*, status, age_min, ctx, stripped, pending, idle_h, reply=None, check
     if cmd_after:
         return "skip", "a slash command (/model, /effort, ...) ran since the last request: cache state unknown"
     if age_min < cfg["WINDOW_MIN"]:
-        return "skip", f"cache warm (request sent {age_min:.0f} min ago), not yet"
+        return "skip", "cache warm, not yet due"
     if age_min > cfg["WINDOW_MAX"]:
-        return "skip", f"cache likely expired (request sent {age_min:.0f} min ago) - a ping would re-write it"
+        return "skip", CACHE_EXPIRED
     if ctx < cfg["MIN_CTX"]:
-        return "skip", f"small context ({ctx // 1000}k)"
+        return "skip", "small context"
     if hold and hold > now:
         return "ping", f"held warm by Victor until {datetime.fromtimestamp(hold):%a %H:%M}"
+    return waiting_decision(pending, idle_h, reply, checked, unacked, now, cfg)
+
+
+def waiting_decision(pending, idle_h, reply, checked, unacked, now, cfg):
+    """The policy for keeping a session warm without a hold, once sending is safe."""
     if reply == "stop":
         return "skip", "the session said nothing is pending (KEEPALIVE: stop)"
     if unacked:
@@ -265,7 +275,7 @@ def session_record(path):
     if not isinstance(r, dict) or not isinstance(r.get("sessionId"), str) or not isinstance(r.get("procStart"), str):
         return None
     pid, started = r.get("pid"), r.get("procStart")
-    if not pid or not started or not r.get("sessionId"):
+    if not pid or not started or not r["sessionId"] or os.path.basename(path) != f"{pid}.json":
         return None
     try:  # procStart is UTC in the ctime format
         rec = datetime.strptime(" ".join(started.split()), "%a %b %d %H:%M:%S %Y").replace(
@@ -275,7 +285,7 @@ def session_record(path):
     real = proc_start_epoch(pid)
     if real is None or abs(real - rec) > 2:
         return None  # pid reused or process gone
-    r["_proc_start"], r["_path"] = rec, path
+    r["_proc_start"], r["_path"] = real, path
     return r
 
 
@@ -616,30 +626,34 @@ def send_message(sock_path, text):
 
 
 def evaluate(r, holds, holders=1, full=False):
-    """-> (action, line, text, facts) for one live session record. full=True skips the tail pre-pass."""
+    """-> (action, line, text, facts, reason) for one live session record."""
     sid, cwd, status = r["sessionId"], r.get("cwd"), r.get("status", "?")
-    label = f"{r.get('name') or sid[:8]} [{sid[:8]}]"
+    label = session_label(sid, r.get("name"))
     path = transcript_path(sid, cwd)
     if not path:
-        return "skip", f"{label}: no transcript", None, None
+        return "skip", f"{label}: no transcript", None, None, "no transcript"
+    hold = holds.get(sid)
+    blocked = None
     if status not in ("idle", "shell"):
-        return "skip", f"{label}: skip (status {status})", None, None
-    if holders != 1:
-        return "skip", f"{label}: skip ({holders} live processes claim this session)", None, None
-    if not full:
+        blocked = f"status {status}"
+    elif holders != 1:
+        blocked = MULTIPLE_HOLDERS if holders else NO_HOLDER
+    if blocked and not hold:
+        return "skip", f"{label}: skip ({blocked})", None, None, blocked
+    # Held skips need the request identity and the ordinary waiting decision for their diagnostics.
+    if not full and not hold:
         facts = scan_transcript(path, r["_proc_start"], tail_bytes=4_000_000)
         # the tail pre-pass may miss facts (an old launch, the request record): it only rules a session OUT
         # on a send time proven by its api-request record that is clearly outside the window
         margin = 20
         if facts["exact"] and facts["age_min"] is not None and (
                 facts["stripped"] or not (CFG["WINDOW_MIN"] - margin <= facts["age_min"] <= CFG["WINDOW_MAX"] + margin)):
-            a, why = decide(status=status, age_min=facts["age_min"], ctx=10**9, stripped=facts["stripped"],
+            _, why = decide(status=status, age_min=facts["age_min"], ctx=10**9, stripped=facts["stripped"],
                             pending={"work"}, idle_h=0)
-            return "skip", f"{label}: skip ({why})", None, None
+            return "skip", f"{label}: request sent {facts['age_min']:.0f}m ago -> SKIP ({why})", None, None, why
     facts = scan_transcript(path, r["_proc_start"])
     name = agent_name(sid)
     pending, waiting = set(), []
-    hold = holds.get(sid)
     if hold:
         waiting.append("Victor asked to keep this session warm until he is back")
     if facts["pending_tasks"]:
@@ -653,23 +667,31 @@ def evaluate(r, holds, holders=1, full=False):
     if dm:
         pending.add("coordination")
         waiting.append(f"agent-chat with {dm[0]} (last DM {dm[1]:.1f} h ago)")
+    if hold:
+        ordinary, _ = waiting_decision(pending, facts["idle_h"], facts["reply"], facts["checked"],
+                                       facts["unacked"], time.time(), CFG)
+        facts["hold_only"] = ordinary == "skip"
     action, why = decide(status=status, age_min=facts["age_min"], ctx=facts["ctx"], stripped=facts["stripped"],
                          pending=pending, idle_h=facts["idle_h"], reply=facts["reply"], checked=facts["checked"],
                          hold=hold, fresh=facts["fresh"], exact=facts["exact"], in_flight=facts["in_flight"],
                          cmd_after=facts["cmd_after"], unacked=facts["unacked"], holders=holders)
+    if action != "skip" and not inbound_ok(cwd, name):
+        action, why = "skip", "inbox won't accept outside messages (crossSessionInbound)"
+    sock = r.get("messagingSocketPath")
+    if action != "skip" and not (sock and os.path.basename(sock) == f"{r['pid']}.sock" and os.path.exists(sock)):
+        action, why = "skip", "no live inbox socket"
     waiting_on = "; ".join(waiting) or "nothing specific (idle keep-alive)"
     pin, prd = PRICES.get(facts["model"], (4, 0.2))
     cost = f"ping ~${facts['ctx'] * prd / 1e6 + 0.01:.2f} vs re-write ~${facts['ctx'] * pin * 2 / 1e6:.2f}"
     age = "-" if facts["age_min"] is None else f"{facts['age_min']:.0f}m"
     line = (f"{label}: {status}, request sent {age} ago, ctx {facts['ctx'] // 1000}k, idle "
             f"{facts['idle_h']:.1f}h, waiting on: {waiting_on} -> {action.upper()} ({why}) [{cost}]")
-    if action != "skip" and not inbound_ok(cwd, name):
-        action, line = "skip", line + " - but its inbox won't accept outside messages (crossSessionInbound)"
-    sock = r.get("messagingSocketPath")
-    if action != "skip" and not (sock and os.path.basename(sock) == f"{r['pid']}.sock" and os.path.exists(sock)):
-        action, line = "skip", line + " - but it has no live inbox socket"
     text = (check_text if action == "check" else ping_text)(waiting_on, facts["idle_h"]) if action != "skip" else None
-    return action, line, text, facts
+    return action, line, text, facts, why
+
+
+def session_label(sid, name=None):
+    return f"{name or sid[:8]} [{sid[:8]}]"
 
 
 def main():
@@ -688,51 +710,92 @@ def main():
             print(f"keepalive disabled ({KILL} exists)")
         return
     os.makedirs(BASE, exist_ok=True)
-    lock = open(LOCK, "w")
-    if not dry:
-        try:  # never two passes at once (launchd + a manual run): no double pings
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            verbose and print("another keepalive pass is running")
-            return
+    with open(LOCK, "a") as lock:
+        if not dry:
+            try:  # never two passes at once (launchd + a manual run): no double pings
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                verbose and print("another keepalive pass is running")
+                return
+        run_pass(dry, verbose)
+
+
+def run_pass(dry, verbose):
     holds = load_holds()
     sent = read_json(SENT, {})
+    skip_path = os.path.join(BASE, "keepalive-skipped.json")
+    previous_skips = read_json(skip_path, {})
+    skipped = {}
+    if isinstance(previous_skips, dict):
+        skipped = {sid: entry for sid, entry in previous_skips.items() if sid in holds and isinstance(entry, dict)}
+
+    def record_skip(sid, label, reason, facts=None, recheck=False):
+        if dry:
+            return
+        if sid not in holds:
+            if recheck:
+                log(f"SKIP {label}: {reason}")
+            return
+        has_facts = facts is not None
+        facts = facts or {}
+        previous = skipped.get(sid, {})
+        request = facts.get("last_dispatch") or facts.get("req_sent")
+        if request is None:  # retain the last known request if the process or transcript vanished
+            request = max(previous.get("request") or 0, sent.get(sid) or 0) or None
+        reasons = previous.get("reasons", []) if previous.get("request") == request else []
+        if reason in reasons:
+            return
+        skipped[sid] = {"request": request, "reasons": [*reasons, reason]}
+        write_json(skip_path, skipped)
+        note = "hold ignored" if facts.get("hold_only", not has_facts) else "held"
+        age = facts.get("age_min")
+        timing = f" (request sent {age:.0f}m ago)" if age is not None else ""
+        log(f"SKIP {label}: {note}: {reason}{timing}")
+
     sessions = list(live_sessions())
     holders = {}
     for r in sessions:
         holders[r["sessionId"]] = holders.get(r["sessionId"], 0) + 1
     for r in sessions:
         sid = r["sessionId"]
+        label = session_label(sid, r.get("name"))
         try:
-            action, line, text, facts = evaluate(r, holds, holders[sid])
+            action, line, _, facts, reason = evaluate(r, holds, holders[sid])
             if action != "skip" and sent.get(sid) == facts["req_sent"]:
-                action, line = "skip", line + " - already pinged for this request"
+                action, reason = "skip", "already pinged for this request"
+                line += f" - {reason}"
             if verbose:
                 print(("* " if action != "skip" else "- ") + line)
-            if action == "skip" or dry:
+            if action == "skip":
+                record_skip(sid, label, reason, facts)
+                continue
+            if dry:
                 continue
             # re-check everything right before sending (the pass may have been slow, a turn may have started):
             # fresh session record, a unique live holder, then the full decision again on a fresh full scan
             again = session_record(r["_path"])
             now_holders = sum(1 for x in live_sessions() if x["sessionId"] == sid)
             if not again or again.get("sessionId") != sid:
-                log(f"SKIP {line} - session record changed just before sending")
+                record_skip(sid, label, "session record changed just before sending", facts, recheck=True)
                 continue
-            action2, line2, text2, facts2 = evaluate(again, holds, now_holders, full=True)
-            if action2 == "skip" or facts2["req_sent"] != facts["req_sent"]:
-                log(f"SKIP {line} - re-check just before sending: {line2.split('-> ', 1)[-1]}")
+            action2, line2, text2, facts2, reason2 = evaluate(again, holds, now_holders, full=True)
+            if action2 == "skip":
+                record_skip(sid, label, reason2, facts2 or facts, recheck=True)
+                continue
+            if facts2["req_sent"] != facts["req_sent"]:
+                record_skip(sid, label, "request changed during the re-check", facts2, recheck=True)
                 continue
             # the slow reads are done: sample status / holder once more, then the deadline AT the write
             last = session_record(r["_path"])
             if (not last or last.get("sessionId") != sid or last.get("status") not in ("idle", "shell")
                     or sum(1 for x in live_sessions() if x["sessionId"] == sid) != 1):
-                log(f"SKIP {line} - session changed during the re-check")
+                record_skip(sid, label, "session changed during the re-check", facts2, recheck=True)
                 continue
             # reserve first (under the pass lock): a failed state write can never lead to a second ping
             sent[sid] = facts2["req_sent"]
             write_json(SENT, sent)
             if (time.time() - facts2["req_sent"]) / 60 > CFG["WINDOW_MAX"]:
-                log(f"SKIP {line} - window closed during the re-check")
+                record_skip(sid, label, CACHE_EXPIRED, facts2, recheck=True)
                 continue
             try:
                 send_message(last["messagingSocketPath"], text2)
@@ -744,6 +807,11 @@ def main():
         except Exception as e:  # one broken session (vanished transcript, odd record) never aborts the pass
             log(f"FAIL {r.get('name') or sid[:8]} [{sid[:8]}]: {type(e).__name__}: {e}")
             verbose and print(f"- {sid[:8]}: error {type(e).__name__}: {e}")
+    for sid in holds.keys() - holders.keys():
+        label = session_label(sid, agent_name(sid))
+        if verbose:
+            print(f"- {label}: {NO_HOLDER}")
+        record_skip(sid, label, NO_HOLDER)
 
 
 if __name__ == "__main__":

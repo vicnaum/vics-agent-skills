@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import keepalive as ka  # noqa: E402
@@ -331,6 +333,144 @@ class Scan(unittest.TestCase):
         f = self.scan(recs, tail_bytes=10_000)
         self.assertTrue(f["partial"])
         self.assertAlmostEqual(f["age_min"], 50, delta=0.5)
+
+
+class HeldPass(unittest.TestCase):
+    sid = "test-held-session"
+    sent_at = 1_800_000_000
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.cwd = root / "project"
+        self.cc = root / "claude"
+        self.sessions = self.cc / "sessions"
+        self.sessions.mkdir(parents=True)
+        chat = root / "agent-chat"
+        chat.mkdir()
+        self.log = chat / "keepalive.log"
+        self.sent = chat / "keepalive-sent.json"
+        holds = chat / "keepalive-holds.json"
+        holds.write_text(json.dumps({self.sid: self.sent_at + 86_400}))
+        (self.cc / "settings.json").write_text('{"crossSessionInbound":"accept"}')
+        self.transcript = self.cc / "projects" / "project" / (self.sid + ".jsonl")
+        self.transcript.parent.mkdir(parents=True)
+        self.proc_start = self.sent_at - 10_000  # the worker was pre-spawned before it claimed the job
+        self.start_patcher(patch.multiple(ka, CC=str(self.cc), BASE=str(chat), LOG=str(self.log),
+                                         SENT=str(self.sent), LOCK=str(chat / "keepalive.lock"),
+                                         KILL=str(chat / "keepalive.off"), HOLDS=str(holds)))
+        self.start_patcher(patch.dict(ka.CFG, WINDOW_MIN=45, WINDOW_MAX=56, MIN_CTX=50_000, IDLE_CAP_H=0))
+        self.start_patcher(patch.object(ka, "proc_start_epoch", return_value=self.proc_start))
+        self.start_patcher(patch.object(sys, "argv", ["keepalive.py"]))
+        self.send = self.start_patcher(patch.object(ka, "send_message"))
+        self.record(1001)
+        self.ping_reply(self.sent_at)
+
+    def start_patcher(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def record(self, pid, **overrides):
+        sock = self.cc / f"{pid}.sock"
+        sock.touch()
+        record = dict(pid=pid, sessionId=self.sid, kind="bg", jobId="job-held", status="idle",
+                      cwd=str(self.cwd), messagingSocketPath=str(sock),
+                      procStart=datetime.fromtimestamp(self.proc_start, timezone.utc).ctime())
+        record.update(overrides)
+        (self.sessions / f"{pid}.json").write_text(json.dumps(record))
+
+    def ping_reply(self, sent_at):
+        rid = f"ping-{sent_at}"
+        reply = asst(sent_at + 16, ref=rid, text="ok")
+        reply["message"]["stop_reason"] = "end_turn"
+        records = [peer(sent_at - 1, ka.MARKER + " ping"),
+                   {"type": "attachment", "timestamp": iso(sent_at - 0.5),
+                    "attachment": {"type": "hook_success", "hookEvent": "UserPromptSubmit"}},
+                   api_req(sent_at, rid), reply,
+                   {"type": "system", "subtype": "stop_hook_summary", "timestamp": iso(sent_at + 19)},
+                   {"type": "system", "subtype": "turn_duration", "timestamp": iso(sent_at + 20)}]
+        with self.transcript.open("a") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+
+    def run_pass(self, age):
+        with patch.object(ka.time, "time", return_value=self.sent_at + age * 60):
+            ka.main()
+
+    def read_log(self):
+        return self.log.read_text() if self.log.exists() else ""
+
+    def test_pings_again_after_completed_peer_reply_on_claimed_spare(self):
+        (self.sessions / "1002.json").write_text('{"pid":1002,"kind":"bg"}')  # unclaimed spare
+        self.sent.write_text(json.dumps({self.sid: self.sent_at - 46 * 60}))
+        self.run_pass(47)
+        self.assertIn("PING", self.read_log())
+        self.assertEqual(json.loads(self.sent.read_text()), {self.sid: self.sent_at})
+
+    def test_ignores_misnamed_record_claiming_the_same_worker(self):
+        original = self.sessions / "1001.json"
+        (self.sessions / "1002.json").write_bytes(original.read_bytes())
+        self.run_pass(47)
+        self.assertIn("PING", self.read_log())
+
+    def test_freshness_uses_verified_process_start_within_timestamp_tolerance(self):
+        recorded = datetime.fromtimestamp(self.sent_at + 1, timezone.utc).ctime()
+        self.record(1001, procStart=recorded)
+        with patch.object(ka, "proc_start_epoch", return_value=self.sent_at - 1):
+            self.run_pass(47)
+        self.assertIn("PING", self.read_log())
+
+    def test_skip_with_independent_waiting_reason_is_logged_as_held(self):
+        self.record(1001, status="shell")
+        self.run_pass(60)
+        log = self.read_log()
+        self.assertIn("held: cache likely expired", log)
+        self.assertNotIn("hold ignored", log)
+
+    def test_logs_each_skip_reason_once_per_request_across_passes(self):
+        self.run_pass(5)
+        self.run_pass(10)
+        self.run_pass(60)
+        self.run_pass(65)
+        self.ping_reply(self.sent_at + 66 * 60)
+        self.run_pass(70)
+        log = self.read_log()
+        self.assertEqual(log.count("SKIP"), 3, log)
+        self.assertEqual(log.count("cache warm"), 2, log)
+        self.assertEqual(log.count("hold ignored: cache likely expired"), 1, log)
+        self.send.assert_not_called()
+
+    def test_logs_duplicate_holders_and_missing_holder(self):
+        self.record(1002)
+        self.run_pass(47)
+        self.record(1003)
+        self.run_pass(48)
+        for path in self.sessions.iterdir():
+            path.unlink()
+        self.run_pass(49)
+        self.run_pass(50)
+        log = self.read_log()
+        self.assertEqual(log.count("SKIP"), 2, log)
+        self.assertIn("multiple live processes claim this session", log)
+        self.assertIn("no live process holds this session", log)
+        self.send.assert_not_called()
+
+    def test_logs_recheck_skip_with_no_inbox_as_hold_ignored(self):
+        # The first scan sees its verified socket. The second sees it gone.
+        record = ka.session_record(str(self.sessions / "1001.json"))
+
+        def recheck(path):
+            Path(record["messagingSocketPath"]).unlink(missing_ok=True)
+            return record
+
+        with patch.object(ka, "live_sessions", return_value=[record]), patch.object(ka, "session_record", recheck):
+            self.run_pass(47)
+        self.run_pass(48)
+        log = self.read_log()
+        self.assertEqual(log.count("SKIP"), 1, log)
+        self.assertIn("hold ignored: no live inbox socket", log)
+        self.send.assert_not_called()
 
 
 if __name__ == "__main__":
