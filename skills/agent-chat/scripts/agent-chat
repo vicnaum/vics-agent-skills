@@ -53,7 +53,7 @@
 #   agent-chat key <name> <key...>          send keys/shortcuts: escape (stop current work), enter,
 #                                           ctrl-c, tab, shift-tab, up/down/left/right, ctrl-b/o/r/t/v...
 #                                           e.g. remote slash command: type <n> "/compact" + key <n> enter
-#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
+#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
 #                                           launch a NEW agent: new iTerm window, --tab = tab in your window,
 #                                           --pane = split next to you, --below = split under you,
 #                                           --of <agent|pane-id> = split that pane instead of yours
@@ -62,6 +62,9 @@
 #                                           --bg = no window at all: a Claude Code background session, or
 #                                           (with --cmd "codex ...") a Codex app-server daemon thread,
 #                                           reusing this session CLI flags; it registers itself as <name>.
+#                                           --codex = plain `codex`, so it runs with your own
+#                                           ~/.codex/config.toml defaults (model, approvals, sandbox).
+#                                           --help on spawn/respawn/watch prints just that command's help.
 #                                           --worker = a helper for YOUR task, --session = an independent
 #                                           session you started; neither = auto (same folder/subfolder = worker).
 #                                           Every spawn records who spawned it ($BASE/spawns/<name>.json)
@@ -108,6 +111,13 @@ if [ "${1:-}" != _watchdog-classify ]; then
 fi
 
 die() { echo "agent-chat: $*" >&2; exit 1; }
+# print one subcommand's block of the header help (`agent-chat spawn --help`)
+sub_help() {
+  awk -v sub_="$1" 'NR == 1 { next } !/^#/ { exit }
+    { line = $0; sub(/^# ?/, "", line) }
+    line ~ "^  agent-chat " { on = (index(line, "  agent-chat " sub_ " ") == 1) }
+    on { print line }' "$0"
+}
 now() { date +"%Y-%m-%dT%H:%M:%S%z"; }
 
 proj_room() { printf '%s' "$PWD" | sed 's/[^a-zA-Z0-9]/-/g'; }
@@ -2249,14 +2259,16 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       --pane) place="pane"; split="vertical"; shift;;
       --below) place="pane"; split="horizontal"; shift;;
       --of) [ -n "${2:-}" ] || die "spawn: --of needs an agent name or pane id"; of="$2"; shift 2;;
+      --codex) cmd="codex"; shift;;
       --bg) place="bg"; shift;;
       --tmux) force_tmux=1; shift;;
       --no-trust) pretrust=0; shift;;
-      -*) die "spawn: unknown arg '$1'";;
+      -h|--help) sub_help spawn; return 0;;
+      -*) die "spawn: unknown arg '$1' (see: agent-chat spawn --help)";;
       *) [ -n "$name" ] && die "spawn: one name only"; name="$1"; shift;;
     esac
   done
-  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust]'
+  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust]'
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || die "invalid agent name '$name'"
   [ -d "$dir" ] || die "no such directory: $dir"
   [ "$place" != bg ] || [ "$force_tmux" = 0 ] || die "spawn: --bg and --tmux are different placements — pick one"
@@ -2586,7 +2598,8 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
       --ignore-cooldown) nocool=1; shift;;
       --no-wait) wait=0; shift;;
       --dry-run) dry=1; shift;;
-      -*) die "respawn: unknown arg '$1'";;
+      -h|--help) sub_help respawn; return 0;;
+      -*) die "respawn: unknown arg '$1' (see: agent-chat respawn --help)";;
       *) [ -n "$name" ] && die "respawn: one name only"; name="$1"; shift;;
     esac
   done
@@ -2848,7 +2861,8 @@ cmd_watch() { # <name...> [--interval S] [--idle-alert MIN] [--busy-alert MIN] [
       --busy-alert) busy_min="$2"; shift 2;;
       --respawn) respawn=1; shift;;
       --report-to) report="$2"; shift 2;;
-      -*) die "watch: unknown arg '$1'";;
+      -h|--help) sub_help watch; return 0;;
+      -*) die "watch: unknown arg '$1' (see: agent-chat watch --help)";;
       *) [ -e "$REG/$1.json" ] || die "watch: no agent named '$1' is registered"; names="$names $1"; shift;;
     esac
   done
