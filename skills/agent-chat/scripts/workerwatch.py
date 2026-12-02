@@ -5,12 +5,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 import codexd
 import keepalive
@@ -20,6 +23,7 @@ CHAT = Path(__file__).resolve().with_name("agent-chat")
 SESS_SCRIPTS = CHAT.parents[2] / "sess" / "scripts"
 MAX_IDLE = 48 * 3600
 WAIT_LIMIT = 10 * 60
+DEFAULT_WORKER_IDLE_RETIRE_H = 2
 TAIL_BYTES = 2_000_000
 AGENT = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROOM = re.compile(r"-?[A-Za-z0-9][A-Za-z0-9_-]{0,128}")
@@ -28,6 +32,73 @@ LIVE = {"idle", "busy", "waiting"}
 ENDED = {"end_turn", "stop_sequence", "max_tokens"}
 CHAT_SENDER = re.compile(r"^\[#[^\]\n]+\] \[[^\]\n]+\] ([a-z0-9_-]+)(?: → you)?: ", re.M)
 CLAUDE_PEER_PREFIX = "Another Claude session sent a message:"
+
+
+def worker_idle_retire_seconds():
+    try:
+        hours = float(os.environ.get("WORKER_IDLE_RETIRE_H", DEFAULT_WORKER_IDLE_RETIRE_H))
+    except ValueError:
+        hours = DEFAULT_WORKER_IDLE_RETIRE_H
+    if not math.isfinite(hours) or hours <= 0:
+        hours = DEFAULT_WORKER_IDLE_RETIRE_H
+    return hours * 3600
+
+
+def retire_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_seconds,
+                   background_work, unread, held, stuck_warm, pending_dialog, target_ready):
+    if status != "idle":
+        return f"status {status}"
+    if raw_status != "idle":
+        return f"raw status {raw_status}"
+    if not turn_ended:
+        return "turn not ended"
+    if idle_seconds < retire_seconds:
+        return "idle under threshold"
+    if background_work:
+        return "background work"
+    if unread:
+        return "parent has unread message"
+    if held:
+        return "keepalive hold"
+    if stuck_warm:
+        return "sess stuck warm"
+    if pending_dialog:
+        return "pending dialog"
+    if not target_ready:
+        return "no resumable retirement target"
+    return None
+
+
+def stop_claude_job(job):
+    try:
+        result = subprocess.run(["claude", "stop", job], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
+    detail = (result.stderr or result.stdout).strip()
+    return result.returncode == 0, detail
+
+
+def request_sess_release(claude_home, sid):
+    config = object_at(Path(claude_home) / "sess" / "web.json")
+    port, token = config.get("port"), config.get("token")
+    if not isinstance(port, int) or not (1 <= port <= 65535) or not isinstance(token, str) or not token:
+        return False, "sess web configuration unavailable"
+    host = f"127.0.0.1:{port}"
+    body = json.dumps({"sid": "codex:" + sid}).encode()
+    request = Request(f"http://{host}/api/codex/release", data=body, method="POST", headers={
+        "Content-Type": "application/json", "Host": host, "Origin": f"http://{host}",
+        "X-Sess-Token": token,
+    })
+    try:
+        with urlopen(request, timeout=15) as response:
+            reply = json.loads(response.read())
+    except (OSError, URLError, ValueError) as error:
+        return False, str(error)
+    if not isinstance(reply, dict):
+        return False, "sess returned an invalid response"
+    if reply.get("ok"):
+        return True, ""
+    return False, reply.get("error") or "sess refused the release"
 
 
 def object_at(path):
@@ -161,6 +232,9 @@ class SessionState:
     detail: str = ""
     since: float = 0
     proc_start: float = 0
+    raw_status: str = ""
+    kind: str = ""
+    job_id: str = ""
 
 
 class Sessions:
@@ -203,7 +277,7 @@ class Sessions:
             if codexd.archived(thread):
                 state = "archived"
             return SessionState(state, thread.get("cwd") or "", path, ", ".join(sorted(flags)),
-                                thread.get("updatedAt") or 0)
+                                thread.get("updatedAt") or 0, raw_status=state)
         if cli != "claude":
             return SessionState("unknown")
         holders = self.holders[sid]
@@ -221,7 +295,8 @@ class Sessions:
             if state == "shell":
                 state = "idle" if record.get("kind") == "bg" and path and keepalive.turn_ended(path) else "busy"
             return SessionState(state, cwd, path, record.get("waitingFor") or "",
-                                proc_start=record.get("_proc_start", 0))
+                                proc_start=record.get("_proc_start", 0), raw_status=record.get("status") or "unknown",
+                                kind=record.get("kind") or "", job_id=record.get("jobId") or "")
         # A missing holder is authoritative for a registered background job.
         # With a terminal registration alone, absence might mean missing hooks.
         if agent.get("term_backend") == "bg":
@@ -229,8 +304,38 @@ class Sessions:
             job = object_at(self.home / "jobs" / job_id / "state.json") if SESSION.fullmatch(job_id) else {}
             if job.get("sessionId") != sid:
                 job = {}
-            return SessionState("stopped", cwd, path, job.get("detail") or "")
+            return SessionState("stopped", cwd, path, job.get("detail") or "", raw_status="stopped",
+                                kind="bg", job_id=job_id)
         return SessionState("unknown", cwd, path)
+
+    def background_work(self, agent, live):
+        if agent.get("cli") == "codex":
+            try:
+                result = self.rpc.call("thread/backgroundTerminals/list", {"threadId": agent["session_id"],
+                                                                            "limit": 1})
+                return bool(result.get("data"))
+            except (OSError, ValueError, RuntimeError, KeyError):
+                return True
+        if not live.path:
+            return True
+        try:
+            facts = keepalive.scan_transcript(live.path, live.proc_start)
+        except (OSError, ValueError, KeyError):
+            return True
+        return bool(facts.get("in_flight") or facts.get("pending_tasks"))
+
+    def unload_codex(self, sid):
+        ok, detail = request_sess_release(self.home, sid)
+        if not ok:
+            return False, f"sess release failed: {detail}"
+        try:
+            self.rpc.call("thread/unsubscribe", {"threadId": sid})
+            thread = self.rpc.call("thread/read", {"threadId": sid, "includeTurns": False})["thread"]
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            return False, str(error)
+        if (thread.get("status") or {}).get("type") != "notLoaded":
+            return False, "still loaded by another client"
+        return True, ""
 
 
 def lifecycle(path, claude_home, claude_ids, live):
@@ -378,6 +483,9 @@ class Watchdog:
     def __init__(self, base, claude_home, now, dry):
         self.base, self.now, self.dry = base, now, dry
         self.dry_notices = 0
+        self.dry_retirements = 0
+        self.retire_seconds = worker_idle_retire_seconds()
+        self.reaper_paused = (base / "workerreaper.off").exists()
         self.state_path = base / "workerwatch-sent.json"
         self.lifecycle_path = Path(os.environ.get("SESS_DIR") or claude_home / "sess") / "state.json"
         self.state = object_at(self.state_path)
@@ -490,6 +598,92 @@ class Watchdog:
                     self.log(f"delivery to {name} returned {rc}; alert stored in #{room}")
         self.save()
 
+    def retirement_facts(self, reg, parent, parent_live, born, tracked):
+        live = self.sessions.get(reg, refresh=True)
+        turn, _ = read_turns(live.path, reg.get("cli"))
+        activity = max(born, turn.end, live.since, tracked.get("restart_since", 0))
+        idle_seconds = max(0, self.now - activity) if activity else 0
+        cursors, reports = read_mailbox(self.base, parent)
+        report = reports.get(reg["name"])
+        if report and int(report.stamp) < int(born):
+            report = None
+        unread = bool(report and (report.line > cursors[report.room] or self.unread(parent, parent_live, report)))
+        holds = object_at(self.base / "keepalive-holds.json")
+        held = isinstance(holds.get(reg["session_id"]), (int, float)) and holds[reg["session_id"]] > self.now
+        stuck = object_at(self.lifecycle_path).get("stuck_warm") or {}
+        stuck_warm = isinstance(stuck, dict) and bool(stuck.get(reg["session_id"]))
+        background = self.sessions.background_work(reg, live) if live.status == "idle" else False
+        target_ready = (reg.get("cli") == "codex" or
+                        (reg.get("term_backend") == "bg" and live.kind == "bg" and live.job_id
+                         and SESSION.fullmatch(live.job_id) and live.job_id == reg.get("term_addr")))
+        blocker = retire_blocker(
+            status=live.status, raw_status=live.raw_status or live.status, turn_ended=bool(turn.end),
+            idle_seconds=idle_seconds, retire_seconds=self.retire_seconds, background_work=background,
+            unread=unread, held=held, stuck_warm=stuck_warm,
+            pending_dialog=live.status == "waiting" or bool(live.detail and "waiting" in live.detail.lower()),
+            target_ready=target_ready)
+        return blocker, live, idle_seconds
+
+    def store_retirement(self, parent, reg, live, hours):
+        room = parent.get("home_room")
+        if room not in parent_rooms(parent):
+            raise RuntimeError("parent has no writable home room")
+        hint = (f"claude attach {live.job_id}" if reg.get("cli") != "codex"
+                else f"codex resume {reg['session_id']}")
+        message = (f"watchdog: retired idle worker {reg['name']} after {hours}h "
+                   f"(resume from sess, or `{hint}`)")
+        marker = json.dumps([reg["session_id"], parent["session_id"], "retired"], separators=(",", ":"))
+        path = self.base / "rooms" / (room + ".jsonl")
+        existing = {row.get("watchdog_id") for _, row in json_lines(path) if row.get("from") == "watchdog"}
+        if marker not in existing:
+            record = {"ts": datetime.fromtimestamp(self.now, timezone.utc).isoformat(), "from": "watchdog",
+                      "to": parent["name"], "msg": message, "watchdog_id": marker}
+            with path.open("ab", buffering=0) as out:
+                out.write((json.dumps(record, ensure_ascii=False) + "\n").encode())
+                os.fsync(out.fileno())
+
+    def retire(self, reg, parent, parent_live, born, tracked):
+        if (self.reaper_paused and not self.dry) or tracked.get("retired"):
+            return False
+        blocker, live, idle_seconds = self.retirement_facts(reg, parent, parent_live, born, tracked)
+        if blocker:
+            return False
+        hours = max(1, int(idle_seconds // 3600))
+        if self.dry:
+            self.log(f"would retire idle worker {reg['name']} after {hours}h")
+            self.dry_retirements += 1
+            return False
+        # Re-read every volatile gate immediately before the external stop/unload.
+        current = registration(self.base, reg["name"])
+        if current and current != reg:
+            return False
+        self.refresh_lifecycle()
+        if registration(self.base, parent["name"]) != parent or inactive(self.entries, parent):
+            return False
+        parent_live = self.sessions.get(parent, refresh=True)
+        if parent_live.status not in LIVE:
+            return False
+        blocker, live, idle_seconds = self.retirement_facts(reg, parent, parent_live, born, tracked)
+        if blocker:
+            return False
+        hours = max(1, int(idle_seconds // 3600))
+        if reg.get("cli") == "codex":
+            retired, detail = self.sessions.unload_codex(reg["session_id"])
+        elif live.kind == "bg" and live.job_id and live.job_id == reg.get("term_addr"):
+            retired, detail = stop_claude_job(live.job_id)
+            if retired and self.sessions.get(reg, refresh=True).status != "stopped":
+                retired, detail = False, "claude stop returned but the job is still running"
+        else:
+            retired, detail = False, "not a verified Claude background job"
+        if not retired:
+            self.log(f"could not retire idle worker {reg['name']} [{reg['session_id'][:8]}]: {detail}")
+            return False
+        self.store_retirement(parent, reg, live, hours)
+        tracked["retired"] = {"at": self.now, "hours": hours}
+        self.log(f"retired idle worker {reg['name']} [{reg['session_id'][:8]}] after {hours}h")
+        self.save()
+        return True
+
     def check(self, path):
         spawn = object_at(path)
         born = epoch(spawn.get("at"))
@@ -530,6 +724,19 @@ class Watchdog:
         if live.status not in LIVE | {"dead", "stopped"}:
             return
         turn, work = read_turns(live.path, reg.get("cli"))
+        retired = tracked.get("retired") or {}
+        if retired:
+            if live.status in {"dead", "stopped"}:
+                tracked.update(status=live.status, state_since=self.now)
+                return
+            if previous in {"dead", "stopped"}:
+                tracked.update(status=live.status, state_since=self.now, restart_since=self.now)
+                tracked.pop("retired", None)
+            elif max(turn.start, live.since) > retired.get("at", 0):
+                tracked["restart_since"] = max(turn.start, live.since)
+                tracked.pop("retired", None)
+            else:
+                return
         if live.status in {"busy", "waiting"} and previous not in {"busy", "waiting"}:
             tracked["busy_since"] = self.now
         if live.status == "waiting":
@@ -540,6 +747,8 @@ class Watchdog:
         if live.status != previous:
             tracked.update(status=live.status, state_since=self.now)
         start = turn.start or tracked.get("busy_since", 0)
+        if self.retire(reg, parent, parent_live, born, tracked):
+            return
         if live.status in {"idle", "dead", "stopped"}:
             activity = max(born, turn.start, turn.end, turn.error_at, live.since, tracked.get("busy_since", 0))
             if self.now - activity > MAX_IDLE:
@@ -563,7 +772,8 @@ class Watchdog:
         if live.status == "idle":
             if report and (report.line > cursors[report.room] or self.unread(parent, parent_live, report)):
                 alert("report", report.signature, f"{name} has an unread report", report)
-            if (work and work.end and int(work.start) >= int(born) and self.now - work.end <= MAX_IDLE
+            if (work and work.end and int(work.start) >= int(max(born, tracked.get("restart_since", 0)))
+                    and self.now - work.end <= MAX_IDLE
                     and (not report or int(report.stamp) < int(work.start))):
                 alert("silent", work.start, f"{name} went idle without reporting (last line: {last_line(work.last)})")
         if live.status == "waiting" and self.now - tracked["wait_since"] > WAIT_LIMIT:
@@ -594,7 +804,8 @@ class Watchdog:
                     self.log(f"could not process {path.stem}: {type(error).__name__}: {error}")
             self.save()
             if self.dry:
-                self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records")
+                self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records; "
+                         f"{self.dry_retirements} proposed retirements")
         finally:
             self.sessions.close()
 

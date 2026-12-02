@@ -87,6 +87,17 @@ class WorkerWatchTest(unittest.TestCase):
             watch.run(self.base, self.claude, now=self.now + elapsed, dry=dry)
         return [call.args[1]['session_id'] for call in push.call_args_list]
 
+    def make_retireable_claude(self, idle_hours=3):
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        path.write_text('')
+        end = -idle_hours * 3600
+        self.turn(end - 30, end)
+        self.spawn.update(at=self.stamp(end - 300), placement='bg')
+        self.worker.update(term_addr='job-child')
+        self.records[-1].update(jobId='job-child')
+        self.put(self.base / 'registry/kid.json', self.worker)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+
     def test_latest_unread_report_in_a_shared_room_wakes_once(self):
         self.mail(-100)
         self.mail(-30)
@@ -236,6 +247,155 @@ class WorkerWatchTest(unittest.TestCase):
         self.assertIn('1 proposed notices from 1 spawn records', printed.getvalue())
         self.assertEqual(self.run_watch(), ['parent'])
 
+    def test_retire_policy_requires_every_safety_gate(self):
+        eligible = dict(status='idle', raw_status='idle', turn_ended=True, idle_seconds=7200,
+                        retire_seconds=7200, background_work=False, unread=False, held=False,
+                        stuck_warm=False, pending_dialog=False, target_ready=True)
+        self.assertIsNone(watch.retire_blocker(**eligible))
+        blocked = {
+            'status': ('busy', 'status busy'),
+            'raw_status': ('shell', 'raw status shell'),
+            'turn_ended': (False, 'turn not ended'),
+            'idle_seconds': (7199, 'idle under threshold'),
+            'background_work': (True, 'background work'),
+            'unread': (True, 'parent has unread message'),
+            'held': (True, 'keepalive hold'),
+            'stuck_warm': (True, 'sess stuck warm'),
+            'pending_dialog': (True, 'pending dialog'),
+            'target_ready': (False, 'no resumable retirement target'),
+        }
+        for field, (value, reason) in blocked.items():
+            with self.subTest(field=field):
+                facts = dict(eligible, **{field: value})
+                self.assertEqual(watch.retire_blocker(**facts), reason)
+
+    def test_reaper_pause_does_not_pause_watchdog_alerts(self):
+        (self.base / 'workerreaper.off').touch()
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('went idle without reporting', self.notices()[0])
+
+    def test_idle_retire_hours_are_configurable_and_invalid_values_are_safe(self):
+        with patch.dict('os.environ', {'WORKER_IDLE_RETIRE_H': '3'}):
+            self.assertEqual(watch.worker_idle_retire_seconds(), 3 * 3600)
+        for value in ('0', '-1', 'nope', 'nan', 'inf'):
+            with self.subTest(value=value), patch.dict('os.environ', {'WORKER_IDLE_RETIRE_H': value}):
+                self.assertEqual(watch.worker_idle_retire_seconds(), 2 * 3600)
+
+    def test_claude_retirement_uses_resumable_stop_command(self):
+        result = CompletedProcess([], 0, 'stopped', '')
+        with patch.object(watch.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(watch.stop_claude_job('job-child'), (True, 'stopped'))
+        self.assertEqual(run.call_args.args[0], ['claude', 'stop', 'job-child'])
+        self.assertNotIn('rm', run.call_args.args[0])
+
+    def test_sess_release_client_uses_saved_token_and_loopback_origin(self):
+        self.put(self.claude / 'sess/web.json', {'port': 9876, 'token': 'secret'})
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            @staticmethod
+            def read():
+                return b'{"ok": true, "released": true}'
+
+        with patch.object(watch, 'urlopen', return_value=Reply()) as open_url:
+            self.assertEqual(watch.request_sess_release(self.claude, 'child'), (True, ''))
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, 'http://127.0.0.1:9876/api/codex/release')
+        self.assertEqual(request.get_header('X-sess-token'), 'secret')
+        self.assertEqual(request.get_header('Origin'), 'http://127.0.0.1:9876')
+        self.assertEqual(json.loads(request.data), {'sid': 'codex:child'})
+
+    def test_idle_claude_worker_is_stopped_and_parent_is_not_woken(self):
+        self.make_retireable_claude()
+
+        def stop(job):
+            self.assertEqual(job, 'job-child')
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
+            self.assertEqual(self.run_watch(), [])
+        stopped.assert_called_once_with('job-child')
+        self.assertEqual(self.notices(), [
+            'watchdog: retired idle worker kid after 3h '
+            '(resume from sess, or `claude attach job-child`)'])
+        self.assertIn('retired idle worker kid [child] after 3h',
+                      (self.base / 'workerwatch.log').read_text())
+        with patch.object(watch, 'stop_claude_job') as stopped_again:
+            self.assertEqual(self.run_watch(300), [])
+        stopped_again.assert_not_called()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_resumed_retired_worker_gets_a_fresh_idle_window(self):
+        self.make_retireable_claude()
+
+        def stop_first(job):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop_first):
+            self.run_watch()
+        self.run_watch(300)  # observe the stopped state
+        self.records.append(dict(sessionId='child', cwd='/project/sub', status='idle', kind='bg',
+                                 jobId='job-child'))
+        with patch.object(watch, 'stop_claude_job') as stop:
+            self.run_watch(600)
+            stop.assert_not_called()
+            stop.side_effect = lambda job: (self.records.pop() is not None, '')
+            self.run_watch(600 + 2 * 3600)
+            stop.assert_called_once_with('job-child')
+
+    def test_dry_run_lists_retirements_without_stopping_or_notifying(self):
+        self.make_retireable_claude()
+        (self.base / 'workerreaper.off').touch()
+        printed = io.StringIO()
+        with patch.object(watch, 'stop_claude_job') as stop, redirect_stdout(printed):
+            self.assertEqual(self.run_watch(dry=True), [])
+        stop.assert_not_called()
+        self.assertEqual(self.notices(), [])
+        self.assertIn('would retire idle worker kid after 3h', printed.getvalue())
+
+    def test_worker_older_than_alert_retention_is_still_retired(self):
+        self.make_retireable_claude(idle_hours=49)
+
+        def stop(job):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
+            self.run_watch()
+        stopped.assert_called_once_with('job-child')
+
+    def assert_retirement_blocked(self):
+        with patch.object(watch, 'stop_claude_job') as stop:
+            self.run_watch()
+        stop.assert_not_called()
+
+    def test_unread_worker_message_blocks_retirement(self):
+        self.make_retireable_claude()
+        self.mail(-100)
+        self.assert_retirement_blocked()
+
+    def test_keepalive_hold_blocks_retirement(self):
+        self.make_retireable_claude()
+        self.put(self.base / 'keepalive-holds.json', {'child': self.now + 3600})
+        self.assert_retirement_blocked()
+
+    def test_sess_stuck_warm_blocks_retirement(self):
+        self.make_retireable_claude()
+        self.put(self.claude / 'sess/state.json', {'stuck_warm': {'child': {'since': self.now - 10}}})
+        self.assert_retirement_blocked()
+
+    def test_reaper_pause_blocks_retirement(self):
+        self.make_retireable_claude()
+        (self.base / 'workerreaper.off').touch()
+        self.assert_retirement_blocked()
+
     def test_auto_folder_boundary_and_explicit_session(self):
         self.records[-1]['cwd'] = self.spawn['dir'] = '/project-other/child'
         self.put(self.base / 'spawns/child.json', self.spawn)
@@ -298,6 +458,77 @@ class WorkerWatchTest(unittest.TestCase):
                 f.write(json.dumps({'type': 'event_msg', 'timestamp': self.stamp(offset), 'payload': event}) + '\n')
         self.threads[sid] = {'id': sid, 'cwd': agent['cwd'], 'status': {'type': kind}, 'path': str(path),
                              'updatedAt': self.now - 20}
+
+    def make_retireable_codex(self):
+        self.spawn.update(cli='codex', placement='bg', at=self.stamp(-12_000))
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.set_codex('kid', self.worker, [
+            (-10_900, {'type': 'user_message', 'message': 'Do the work'}),
+            (-10_899, {'type': 'task_started'}),
+            (-10_800, {'type': 'task_complete', 'last_agent_message': 'Done.'}),
+        ])
+        self.threads['child']['updatedAt'] = self.now - 10_800
+
+    def test_codex_worker_releases_sess_then_unsubscribes_and_verifies_not_loaded(self):
+        self.make_retireable_codex()
+        unloaded = {'value': False}
+
+        def rpc(method, args):
+            if method == 'thread/backgroundTerminals/list':
+                return {'data': []}
+            if method == 'thread/unsubscribe':
+                unloaded['value'] = True
+                return {'status': 'unsubscribed'}
+            if method == 'thread/read':
+                thread = dict(self.threads[args['threadId']])
+                if unloaded['value']:
+                    thread['status'] = {'type': 'notLoaded'}
+                return {'thread': thread}
+            self.fail(f'unexpected RPC: {method}')
+
+        self.rpc.call.side_effect = rpc
+        with patch.object(watch, 'request_sess_release', return_value=(True, '')) as release:
+            self.assertEqual(self.run_watch(), [])
+        release.assert_called_once_with(self.claude, 'child')
+        self.assertEqual(self.notices(), [
+            'watchdog: retired idle worker kid after 3h '
+            '(resume from sess, or `codex resume child`)'])
+
+    def test_codex_worker_is_not_claimed_retired_while_another_client_holds_it(self):
+        self.make_retireable_codex()
+
+        def rpc(method, args):
+            if method == 'thread/backgroundTerminals/list':
+                return {'data': []}
+            if method == 'thread/unsubscribe':
+                return {'status': 'unsubscribed'}
+            if method == 'thread/read':
+                return {'thread': self.threads[args['threadId']]}
+            self.fail(f'unexpected RPC: {method}')
+
+        self.rpc.call.side_effect = rpc
+        with patch.object(watch, 'request_sess_release', return_value=(True, '')):
+            self.run_watch()
+        self.assertFalse(any('retired idle worker' in message for message in self.notices()))
+        self.assertIn('still loaded by another client', (self.base / 'workerwatch.log').read_text())
+
+    def test_codex_worker_is_not_unsubscribed_when_sess_release_is_unavailable(self):
+        self.make_retireable_codex()
+        methods = []
+
+        def rpc(method, args):
+            methods.append(method)
+            if method == 'thread/backgroundTerminals/list':
+                return {'data': []}
+            if method == 'thread/read':
+                return {'thread': self.threads[args['threadId']]}
+            self.fail(f'unexpected RPC: {method}')
+
+        self.rpc.call.side_effect = rpc
+        with patch.object(watch, 'request_sess_release', return_value=(False, 'sess down')):
+            self.run_watch()
+        self.assertNotIn('thread/unsubscribe', methods)
+        self.assertFalse(any('retired idle worker' in message for message in self.notices()))
 
     def test_codex_worker_limit_and_stream_diagnostics_are_deduplicated(self):
         self.spawn['cli'] = 'codex'

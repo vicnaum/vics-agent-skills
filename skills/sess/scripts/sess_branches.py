@@ -9,6 +9,38 @@ from pathlib import Path
 CLAUDE_HOME = Path(os.environ.get("SESS_CLAUDE_HOME", "~/.claude")).expanduser()
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _title_cache = {}
+# Transcripts only grow, so the scan state (offset + titles found so far) is kept on disk: after a restart
+# only the bytes added since are read. Keyed by path; identity/signature guard against replaced files.
+_TITLE_CACHE_FILE = CLAUDE_HOME / "sess" / "title-cache.json"
+_title_cache_dirty = [False, 0.0]
+
+
+def _load_title_cache():
+    try:
+        with open(_TITLE_CACHE_FILE) as f:
+            raw = json.load(f)
+        for path, (identity, signature, offset, titles) in raw.items():
+            _title_cache[path] = (tuple(identity), tuple(signature), offset, titles)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def save_title_cache(force=False):
+    import time
+    if not _title_cache_dirty[0] or (not force and time.time() - _title_cache_dirty[1] < 30):
+        return
+    try:
+        _TITLE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _TITLE_CACHE_FILE.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump({p: list(v) for p, v in _title_cache.items()}, f)
+        os.replace(tmp, _TITLE_CACHE_FILE)
+        _title_cache_dirty[:] = [False, time.time()]
+    except OSError:
+        pass
+
+
+_load_title_cache()
 _stripped_suffix = re.compile(r" \(Stripped(?: \d+)?\)$")
 
 
@@ -67,24 +99,41 @@ def transcript_titles(path, cwd, first):
             if old[1][1] < stat.st_size:
                 stream.seek(old[2])
                 titles.update(old[3])
+        # Read big chunks and let bytes.find locate the rare title records; only those lines are parsed.
+        # (A Python loop over every line of every transcript made a cold sess start take ~15 s.)
         offset = stream.tell()
-        for raw in stream:
-            if not raw.endswith(b"\n") or offset + len(raw) > stat.st_size:
+        remaining = stat.st_size - offset
+        carry = b""
+        while remaining > 0:
+            chunk = stream.read(min(8 << 20, remaining))
+            if not chunk:
                 break
-            offset += len(raw)
-            if b'"custom-title"' not in raw and b'"ai-title"' not in raw:
-                continue
-            try:
-                row = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(row, dict) or row.get("type") not in ("custom-title", "ai-title"):
-                continue
-            kind = row["type"]
-            title = real_title(row.get("customTitle") or row.get("aiTitle") or row.get("title"), cwd, first)
-            if title and not (stripped and _stripped_suffix.search(title)):
-                titles[kind] = title
+            remaining -= len(chunk)
+            buf = carry + chunk
+            end = buf.rfind(b"\n") + 1          # only complete lines; the rest waits for the next chunk
+            complete, carry = buf[:end], buf[end:]
+            hits = []
+            for marker in (b'"custom-title"', b'"ai-title"'):
+                at = complete.find(marker)
+                while at != -1:
+                    start = complete.rfind(b"\n", 0, at) + 1
+                    stop = complete.find(b"\n", at) + 1
+                    hits.append((start, complete[start:stop]))
+                    at = complete.find(marker, stop)
+            for _, raw in sorted(set(hits)):
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") not in ("custom-title", "ai-title"):
+                    continue
+                title = real_title(row.get("customTitle") or row.get("aiTitle") or row.get("title"), cwd, first)
+                if title and not (stripped and _stripped_suffix.search(title)):
+                    titles[row["type"]] = title
+            offset += len(complete)
         _title_cache[path] = (identity, signature, offset, titles)
+        _title_cache_dirty[0] = True
+    save_title_cache()
     return titles
 
 
