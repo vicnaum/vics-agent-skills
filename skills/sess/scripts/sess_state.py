@@ -53,6 +53,10 @@ class StateView:
     def id_of(self, sid):
         return self.ids.get(sid, sid)
 
+    def lineage_members(self, sid):
+        root = self.roots.get(sid, sid)
+        return (member for member in self.facts if self.roots.get(member, member) == root)
+
 
 class StateStore:
     def __init__(self, directory=SESS_DIR):
@@ -159,6 +163,8 @@ class StateStore:
         facts = self._ready(data, live, candidates, paths)
         tracked = set(data["branches"])
         tracked.update(b["current"] for b in data["branches"].values() if b.get("current"))
+        tracked.update(data["links"])
+        tracked.update(data["links"].values())
         if facts is None:
             facts = transcript_facts(tracked | set(candidates) | set(live), paths)
         ids, roots, splits, abandoned = branch_ids(facts, live, tracked, data["splits"], data["links"])
@@ -212,6 +218,14 @@ class StateStore:
         with self._edit() as data:
             bid = self._key(data, key)
             data["branches"].setdefault(bid, {})["kept"] = bool(kept)
+
+    def link_continuation(self, source, target):
+        """Record the session started by a resume before its transcript exists."""
+        if source == target:
+            return
+        with self._edit() as data:
+            self._ready(data, candidates=(source, target))
+            data["links"].setdefault(target, source)
 
     def seed_kept(self, keys):
         with self._edit() as data:

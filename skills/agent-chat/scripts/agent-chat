@@ -1053,47 +1053,91 @@ cc_fork_source() {
   source=$($JQ -r '.source // empty' "$1.stripper.json" 2>/dev/null)
   case "$source" in *.jsonl) printf '%s\n' "${source##*/}" | sed 's/\.jsonl$//'; return;; esac
   $JQ -Rnr --arg sid "$2" 'first(inputs | fromjson? | select(.sessionId == $sid)
-      | .forkedFrom.sessionId | strings | select(. != $sid))' "$1" 2>/dev/null
+      | (.forkedFrom.sessionId // (select(.type == "derived-from") |
+          [.sessions[]? | select(.type == "claude_code_session" and .via == "fork") | .id]
+          | select(length == 1) | .[0]))
+      | strings | select(. != $sid))' "$1" 2>/dev/null
 }
 
-# SessionStart may follow a CLI restart or a session switch in the same CLI.
-# Require both lineage and current job/pane proof before changing a name.
+cc_transcript() { # sid [reported path]
+  local sid="$1" path="${2:-}" matches
+  case "$path" in
+    "$CC_HOME"/projects/*/"$sid.jsonl") [ ! -f "$path" ] || { printf '%s\n' "$path"; return; };;
+  esac
+  matches=("$CC_HOME"/projects/*/"$sid.jsonl")
+  [ "${#matches[@]}" = 1 ] && [ -f "${matches[0]}" ] && printf '%s\n' "${matches[0]}"
+}
+
+cc_rewind_source() {
+  head -n 1 "$1" | $JQ -er --arg sid "$2" 'select(.type == "rewind-origin" and .sessionId == $sid)
+      | .forkedFrom | select(.operation == "rewind") | .sessionId' 2>/dev/null
+}
+
+# Require lineage and current job/pane proof. An explicit sess resume
+# supplies the transcript it launched even before the daemon writes a copy.
 cc_rebind_fork() {
-  local sid="$1" path="$2" rec="$3" prior="$1" candidate entry name="" live i
-  local tb ta src proof tty="" pid="" born="" parent="" pb="" verified=""
-  case "$path" in "$CC_HOME"/projects/*/"$sid.jsonl") ;; *) return 1;; esac
+  local sid="$1" path="$2" rec="$3" requested="${4:-}" prior="$1" candidate entry name="" live i
+  local tb ta src proof tty="" pid="" born="" parent="" pb="" verified="" job rewind="" old
+  if [ -n "$requested" ]; then prior="$requested"; fi
   for ((i=0; i<16; i++)); do
-    candidate=$(cc_fork_source "$path" "$prior")
-    [[ "$candidate" =~ ^[0-9a-fA-F-]{36}$ ]] && [ "$candidate" != "$sid" ] && [ "$candidate" != "$prior" ] || return 1
+    if [ "$i" = 0 ] && [ "$prior" != "$sid" ]; then
+      candidate="$prior"
+    else
+      candidate=$(cc_fork_source "$path" "$prior")
+      [ "$candidate" != "$prior" ] || return 1
+      if [ -n "$requested" ] && [ "$prior" = "$requested" ] &&
+        [ "$(cc_rewind_source "$path" "$prior")" = "$candidate" ]; then
+        rewind="$candidate"
+      fi
+    fi
+    [[ "$candidate" =~ ^[0-9a-fA-F-]{36}$ ]] && [ "$candidate" != "$sid" ] || return 1
     prior="$candidate"; path="${path%/*}/$prior.jsonl"
     name=$($JQ -sr --arg sid "$prior" '[.[] | select(.session_id == $sid and (.cli // "claude") == "claude")
       | .name] | if length == 1 then .[0] elif length > 1 then "-" else empty end' "$REG"/*.json 2>/dev/null)
     [ "$name" != "-" ] || return 1
     [ -z "$name" ] || break
+    path=$(cc_transcript "$prior" "$path") || return 1
   done
   [ -n "$name" ] || return 1
   entry=$(cat "$REG/$name.json") || return 1
   [ "$(cc_field "$rec" 2)" = "$sid" ] || return 1
   tb=$(reg_get "$name" term_backend); ta=$(reg_get "$name" term_addr); src=$(reg_get "$name" term_src)
   if cc_is_bg "$rec"; then
-    [ "$tb" = bg ] && [ "$ta" = "$(cc_field "$rec" 4)" ] || return 1
-    src="session-file"
+    job=$(cc_field "$rec" 4)
+    if [ "$tb" != bg ] || [ "$ta" != "$job" ]; then
+      [[ "$job" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+      $JQ -e --arg sid "$sid" '.sessionId == $sid' "$CC_HOME/jobs/$job/state.json" >/dev/null 2>&1 || return 1
+    fi
+    tb=bg; ta="$job"; src="session-file"
   else
-    [ "$(reg_get "$name" term_verified_session)" = "$prior" ] || return 1
-    proof=$(session_proof claude "$sid" "$tb" "$ta") || return 1
-    read -r tty pid born parent pb <<< "$proof"
-    [ "$pid" = "$(cc_field "$rec" 1)" ] &&
+    if [ "$(reg_get "$name" term_verified_session)" = "$prior" ] &&
+      proof=$(session_proof claude "$sid" "$tb" "$ta"); then
+      read -r tty pid born parent pb <<< "$proof"
       [ "$tty" = "$(reg_get "$name" term_tty)" ] &&
-      [ "$parent" = "$(reg_get "$name" term_shell_pid)" ] &&
-      [ "$pb" = "$(reg_get "$name" term_shell_birth)" ] || return 1
+        [ "$parent" = "$(reg_get "$name" term_shell_pid)" ] &&
+        [ "$pb" = "$(reg_get "$name" term_shell_birth)" ] || return 1
+    else
+      # A stripped continuation can be reopened in a new terminal after park.
+      [ -f "${2}.stripper.json" ] || return 1
+      read -r tb ta src <<< "$(detect_term claude "$sid" "$name")"
+      proof=$(session_proof claude "$sid" "$tb" "$ta") || return 1
+      read -r tty pid born parent pb <<< "$proof"
+    fi
+    [ "$pid" = "$(cc_field "$rec" 1)" ] || return 1
     verified="$sid"
   fi
   live=$(cc_holder "$sid") && [ "$(cc_field "$rec" 1)" = "$(cc_field "$live" 1)" ] || return 1
-  [ -z "$(cc_holders "$prior")" ] && [ "$entry" = "$(cat "$REG/$name.json")" ] &&
-    ! resolve_name "$sid" >/dev/null || return 1
-  $JQ --arg old "$prior" --arg sid "$sid" --arg src "$src" --arg ib "$(cc_field "$rec" 7)" \
+  old=$(cc_holders "$prior")
+  # A sess rewind intentionally keeps the source available in its original
+  # process. Only hand off from that direct source while it is still idle.
+  if [ -n "$old" ]; then
+    [ "$rewind" = "$prior" ] && [[ "$old" != *$'\n'* ]] &&
+      [ "$(cc_field "$old" 5)" = idle ] && [ "$(cc_field "$old" 8)" = "$(cc_field "$rec" 8)" ] || return 1
+  fi
+  [ "$entry" = "$(cat "$REG/$name.json")" ] && ! resolve_name "$sid" >/dev/null || return 1
+  $JQ --arg old "$prior" --arg sid "$sid" --arg tb "$tb" --arg ta "$ta" --arg src "$src" --arg ib "$(cc_field "$rec" 7)" \
     --arg tty "$tty" --arg pid "$pid" --arg birth "$born" --arg parent "$parent" --arg pb "$pb" --arg verified "$verified" \
-    'select(.session_id == $old) | .session_id = $sid | .term_src = $src
+    'select(.session_id == $old) | .session_id = $sid | .term_backend = $tb | .term_addr = $ta | .term_src = $src
      | .term_tty = $tty | .term_cli_pid = $pid | .term_cli_birth = $birth
      | .term_shell_pid = $parent | .term_shell_birth = $pb | .term_verified_session = $verified
      | if $ib == "" then del(.inbox) else .inbox = $ib end' \
@@ -1102,28 +1146,34 @@ cc_rebind_fork() {
   mv "$REG/$name.json.tmp.$$" "$REG/$name.json" && printf '%s\n' "$name"
 }
 
-cc_start_rebind() {
-  local sid="$1" path="$2" mode="$3" p cmd birth
-  local matches
-  [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
-  if [ ! -f "$path" ]; then
-    # A switch across project directories can report the earlier project's path.
-    matches=("$CC_HOME"/projects/*/"$sid.jsonl")
-    [ "${#matches[@]}" = 1 ] && [ -f "${matches[0]}" ] || return 1
-    path="${matches[0]}"
+cmd_rebind_claude() { # sess's verified background launch; no-op without an eligible ancestor
+  local source="$1" sid="$2" job="$3" rec path name
+  [[ "$source" =~ ^[0-9a-fA-F-]{36}$ && "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
+  path=$(cc_transcript "$source") || return 1
+  rec=$(cc_holder "$sid") && cc_is_bg "$rec" && [ "$(cc_field "$rec" 4)" = "$job" ] || return 1
+  resolve_name "$sid" >/dev/null && return 0
+  if name=$(cc_rebind_fork "$sid" "$path" "$rec" "$source"); then
+    stamp_status "$name" idle
   fi
-  [ -n "$(cc_fork_source "$path" "$sid")" ] || return 1
+  return 0
+}
+
+cc_start_rebind() {
+  local sid="$1" path="$2" mode="$3" event="$4" p cmd birth rec found
+  [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
+  found=$(cc_transcript "$sid" "$path")
+  [ -n "$found" ] || [ "$event" = SessionStart ] || return 1
   while IFS=$'\t' read -r p _ cmd; do
     case "$(cli_of_cmd "$cmd")" in claude) break;; codex|opencode) return 1;; esac
     p=""
   done <<< "$(ancestry)"
   [ -n "$p" ] && birth=$(process_token "$p") || return 1
-  local rec
   rec=$(cc_record "$p")
-  if [ "$(cc_field "$rec" 2)" = "$sid" ]; then
-    cc_rebind_fork "$sid" "$path" "$rec"
+  if [ -n "$found" ] && [ "$(cc_field "$rec" 2)" = "$sid" ]; then
+    cc_rebind_fork "$sid" "$found" "$rec"
     return
   fi
+  [ "$event" = SessionStart ] || return 1
   # In-place /branch and /resume can wait for SessionStart before changing
   # the PID file. Return from the hook and finish only if this PID switches.
   ( cc_wait_rebind "$sid" "$path" "$mode" "$p" "$birth" </dev/null >/dev/null 2>&1 & )
@@ -1131,12 +1181,12 @@ cc_start_rebind() {
 }
 
 cc_wait_rebind() {
-  local sid="$1" path="$2" mode="$3" p="$4" birth="$5" i rec name
+  local sid="$1" path="$2" mode="$3" p="$4" birth="$5" i rec name found
   for ((i=0; i<30; i++)); do
     same_process "$p" "$birth" || return 1
     rec=$(cc_record "$p")
-    if [ "$(cc_field "$rec" 2)" = "$sid" ]; then
-      name=$(cc_rebind_fork "$sid" "$path" "$rec") || return 1
+    if [ "$(cc_field "$rec" 2)" = "$sid" ] && found=$(cc_transcript "$sid" "$path"); then
+      name=$(cc_rebind_fork "$sid" "$found" "$rec") || return 1
       stamp_status "$name" idle
       [ -z "$mode" ] || printf '%s\n' "$mode" > "$STATUS/$name.mode"
       return
@@ -3000,11 +3050,15 @@ cmd_hook() {
   [ -n "$sid" ] || exit 0
   pmode=$(printf '%s' "$input" | $JQ -r '.permission_mode // empty' 2>/dev/null)
   if ! name=$(resolve_name "$sid"); then
-    [ "$event" = SessionStart ] || exit 0
-    source=$(printf '%s' "$input" | $JQ -r '.source // empty')
-    case "$source" in resume|startup) ;; *) exit 0;; esac
+    case "$event" in
+      SessionStart)
+        source=$(printf '%s' "$input" | $JQ -r '.source // empty')
+        case "$source" in fork|resume|startup) ;; *) exit 0;; esac;;
+      UserPromptSubmit|Stop) ;;  # a daemon copy can materialize on its first turn
+      *) exit 0;;
+    esac
     transcript=$(printf '%s' "$input" | $JQ -r '.transcript_path // empty')
-    name=$(cc_start_rebind "$sid" "$transcript" "$pmode") || exit 0
+    name=$(cc_start_rebind "$sid" "$transcript" "$pmode" "$event") || exit 0
   fi
   [ -n "$pmode" ] && { mkdir -p "$STATUS"; printf '%s\n' "$pmode" > "$STATUS/$name.mode"; }
   # stamp coarse state from the event (fallback signal; the live title glyph is
@@ -3048,6 +3102,7 @@ set -- "${ARGS[@]}"
 cmd="${1:-help}"; shift 2>/dev/null || true
 case "$cmd" in
   register)   cmd_register "$@";;
+  rebind-claude) cmd_rebind_claude "$@";;
   unregister) cmd_unregister "$@";;
   send)       cmd_send "$@";;
   read)       cmd_read "$@";;

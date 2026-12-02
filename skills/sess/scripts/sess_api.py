@@ -14,7 +14,8 @@ SKILLS = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SKILLS / "agent-chat" / "scripts"))
 import keepalive as _ka  # noqa: E402
-from sess_branches import CLAUDE_HOME, SESSION_ID, branch_heads  # noqa: E402
+from sess_branches import (CLAUDE_HOME, SESSION_ID, branch_heads, first_prompt, lineage_title,  # noqa: E402
+                           real_title, transcript_titles)
 from sess_state import StateStore  # noqa: E402
 
 API_VERSION = 1

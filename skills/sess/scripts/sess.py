@@ -26,12 +26,13 @@ card <session>                          print the park notes
 import glob
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
 from datetime import datetime
 
-from sess_branches import CLAUDE_HOME, branch_heads
+from sess_branches import CLAUDE_HOME, branch_heads, first_prompt, lineage_title, real_title, transcript_titles
 from sess_state import SESS_DIR, StateStore
 from sess_api import live_sessions, stop_process, strip_all, verify
 
@@ -94,24 +95,40 @@ def resolve(target):
 
 
 def transcript_meta(path):
-    """-> (cwd, title) from the transcript itself (for sessions that aren't running)."""
-    cwd = title = title_kind = None
+    """Find the project and first prompt used to distinguish previews from actual titles."""
+    cwd = first = None
     with open(path, "rb") as f:
-        for raw in f:
-            if not cwd and b'"cwd"' in raw:
-                try:
-                    cwd = json.loads(raw).get("cwd")
-                except ValueError:
-                    pass
-            if b'"custom-title"' in raw or b'"ai-title"' in raw or b'"agent-name"' in raw:
-                try:
-                    r = json.loads(raw)
-                except ValueError:
-                    continue
-                t = r.get("customTitle") or r.get("aiTitle") or r.get("agentName") or r.get("title")
-                if t and (r.get("type") == "custom-title" or not title or title_kind != "custom-title"):
-                    title, title_kind = t, r.get("type")
-    return cwd, title
+        for raw in f.read(300_000).splitlines():
+            if b'"cwd"' not in raw and b'"user"' not in raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                cwd = cwd or row.get("cwd")
+                first = first or first_prompt(row)
+            if cwd and first:
+                break
+    return cwd, first
+
+
+def park_title(sid, path, rec):
+    view = STORE.view(candidates=(sid,), paths=(path,))
+    branch = view.data["branches"].get(view.id_of(sid), {})
+    if branch.get("name"):
+        return branch["name"]
+    heads = {}
+    for member in view.lineage_members(sid):
+        filename = view.facts[member]["path"]
+        try:
+            cwd, first = transcript_meta(filename)
+            heads[member] = dict(mtime=view.facts[member]["mtime"], **transcript_titles(filename, cwd, first))
+        except OSError:
+            continue
+    cwd, first = transcript_meta(path)
+    live = real_title(rec.get("name"), cwd, first) if rec and rec.get("nameSource") == "user" else None
+    return lineage_title(heads, sid, live_title=live, parked=real_title(branch.get("park_title"), cwd, first))[0]
 
 
 def money(facts):
@@ -170,7 +187,7 @@ def cmd_park(args):
     age = facts["age_min"]
     warm = bool(rec and age is not None and facts["exact"] and facts["fresh"] and age < 50 and not facts["stripped"])
     status = rec.get("status") if rec else "not running"
-    name = (rec or {}).get("name") or transcript_meta(path)[1] or sid[:8]
+    name = park_title(sid, path, rec) or sid[:8]
     agent = ka.agent_name(sid)
     print(f"{name} [{sid[:8]}]: {status}, context {facts['ctx'] // 1000}k, last request "
           f"{'-' if age is None else f'{age:.0f} min ago'} -> cache {'WARM' if warm else 'cold'}")
@@ -249,7 +266,7 @@ def park_after_own_notes(sid, path, rec):
     if facts["pending_tasks"]:
         sys.exit("sess: background work is still running: " + "; ".join(facts["pending_tasks"].values())
                  + " - not parking (run `sess park <session> --no-notes --force` to override)")
-    name = (rec or {}).get("name") or sid[:8]
+    name = park_title(sid, path, rec) or sid[:8]
     finish_park(sid, path, rec, facts, name, ka.agent_name(sid), notes)
 
 
@@ -282,14 +299,16 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     # 4. record
     cwd = (rec or {}).get("cwd") or transcript_meta(path)[0] or ""
     park_card = {}
-    if notes:
-        park_card["notes"] = f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: claude -r {fork}\n\n{notes}\n"
     bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
-    STORE.set_state("parked", sid=sid, path=path, live={r["sessionId"] for r in live_sessions()},
-                    current=fork, park_title=name, agent=agent, cwd=cwd, parked_ctx=facts["ctx"],
-                    fork_ctx=fk["ctx"], background=bg, **park_card)
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
-    print(f"  {stopped}; parked.\n  resume: cd {cwd} && {how}")
+    if name != sid[:8]:
+        how += f" -n {shlex.quote(name[:80])}"
+    if notes:
+        park_card["notes"] = f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: {how}\n\n{notes}\n"
+    STORE.set_state("parked", sid=sid, path=path, live={r["sessionId"] for r in live_sessions()},
+                    current=fork, park_title=name if name != sid[:8] else None, agent=agent, cwd=cwd, parked_ctx=facts["ctx"],
+                    fork_ctx=fk["ctx"], background=bg, **park_card)
+    print(f"  {stopped}; parked.\n  resume: cd {shlex.quote(cwd)} && {how}")
 
 
 # ---------- the rest ----------

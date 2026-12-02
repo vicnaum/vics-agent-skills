@@ -8,6 +8,98 @@ from pathlib import Path
 
 CLAUDE_HOME = Path(os.environ.get("SESS_CLAUDE_HOME", "~/.claude")).expanduser()
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_title_cache = {}
+_stripped_suffix = re.compile(r" \(Stripped(?: \d+)?\)$")
+
+
+def auto_name(name, cwd):
+    folder = Path(cwd).name if cwd else ""
+    return bool(folder and re.fullmatch(re.escape(folder) + r"-[0-9a-f]{2,4}", name or ""))
+
+
+def real_title(title, cwd, first=None):
+    if not isinstance(title, str) or not title.strip() or auto_name(title, cwd):
+        return None
+    title = title.strip()
+    if title.lower().startswith(("<", "[prior context", "[context from")):
+        return None
+    # Claude and session-stripper can store a preview as a custom-title.
+    preview = _stripped_suffix.sub("", title)
+    if preview == "Untitled session" and preview != title:
+        return None
+    if first:
+        normalized = " ".join(first.split())
+        if " ".join(preview.split()) in {normalized, " ".join(first.strip()[:80].split()), normalized[:80]}:
+            return None
+    return title
+
+
+def first_prompt(row):
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+        return None
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        if any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
+            return None
+        text = " ".join(block.get("text", "") for block in content
+                        if isinstance(block, dict) and block.get("type") == "text").strip()
+    else:
+        return None
+    if text and not text.startswith(("<", "[Context from", "[Prior context")):
+        return text[:600]
+    return None
+
+
+def transcript_titles(path, cwd, first):
+    """Find the last real custom and AI titles, including records between the head and tail."""
+    with open(path, "rb") as stream:
+        stat = os.fstat(stream.fileno())
+        stripped = os.path.isfile(f"{path}.stripper.json")
+        identity = (stat.st_dev, stat.st_ino, cwd, first, stripped)
+        signature = (stat.st_mtime_ns, stat.st_size)
+        old = _title_cache.get(path)
+        titles = {}
+        if old and old[0] == identity:
+            if old[1] == signature:
+                return old[3]
+            if old[1][1] < stat.st_size:
+                stream.seek(old[2])
+                titles.update(old[3])
+        offset = stream.tell()
+        for raw in stream:
+            if not raw.endswith(b"\n") or offset + len(raw) > stat.st_size:
+                break
+            offset += len(raw)
+            if b'"custom-title"' not in raw and b'"ai-title"' not in raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("type") not in ("custom-title", "ai-title"):
+                continue
+            kind = row["type"]
+            title = real_title(row.get("customTitle") or row.get("aiTitle") or row.get("title"), cwd, first)
+            if title and not (stripped and _stripped_suffix.search(title)):
+                titles[kind] = title
+        _title_cache[path] = (identity, signature, offset, titles)
+    return titles
+
+
+def lineage_title(heads, sid, *, live_title=None, parked=None):
+    ordered = sorted(heads, key=lambda member: (heads[member].get("mtime", 0), member == sid, member),
+                     reverse=True)
+    for member in ordered:
+        if heads[member].get("custom-title"):
+            return heads[member]["custom-title"], "user"
+    if live_title or parked:
+        return live_title or parked, "user"
+    for member in ordered:
+        if heads[member].get("ai-title"):
+            return heads[member]["ai-title"], "ai"
+    return None, "id"
 
 
 def _signature(path):
@@ -33,13 +125,21 @@ def _read_fact(path, signature, sidecar, sidecar_signature):
         with path.open("rb") as f:
             prefix = f.read(300_000)
         for line in prefix.splitlines():
-            if b'"forkedFrom"' not in line:
+            if b'"forkedFrom"' not in line and b'"derived-from"' not in line:
                 continue
             try:
-                link = json.loads(line).get("forkedFrom") or {}
+                row = json.loads(line)
+                if row.get("sessionId") != path.stem:
+                    continue
+                link = row.get("forkedFrom") or {}
                 parent = link.get("sessionId")
                 continuation = link.get("operation") == "rewind"
-            except (ValueError, AttributeError):
+                if not parent and row.get("type") == "derived-from":
+                    sources = [entry.get("id") for entry in row.get("sessions", ())
+                               if entry.get("type") == "claude_code_session" and entry.get("via") == "fork"]
+                    if len(sources) == 1:
+                        parent = sources[0]
+            except (ValueError, AttributeError, TypeError):
                 continue
             if parent:
                 break
@@ -87,7 +187,7 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
     parents = {sid: f["parent"] for sid, f in facts.items() if f.get("parent")}
     explicit = {sid for sid, f in facts.items() if f.get("continuation")}
     for sid, parent in (links or {}).items():
-        if sid not in parents and sid != parent:
+        if sid != parent and parents.get(sid, parent) == parent:
             parents[sid] = parent
             explicit.add(sid)
     children = defaultdict(list)
@@ -119,7 +219,7 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
             else:
                 abandoned.add(sid)
 
-    split_roots = splits | new_splits
+    split_roots = (splits | new_splits) - explicit
     ids, roots = {}, {}
     for sid in sorted(set(facts) | set(parents) | set(parents.values()) | live):
         chain = {}
