@@ -27,6 +27,12 @@ parse_ts = _ka.parse_ts
 session_record = _ka.session_record
 
 
+def turn_ended(path):
+    """True when the session's last turn has finished (it is at its prompt), even if its record still says
+    busy/shell because background shells are running."""
+    return bool(_ka.turn_ended(path))
+
+
 def scan_transcript(path, process_start, *, tail_bytes=4_000_000):
     facts = _ka.scan_transcript(path, process_start, tail_bytes=tail_bytes)
     keys = ("ctx", "model", "stripped", "req_sent", "fresh", "in_flight", "pending_tasks", "idle_h")
