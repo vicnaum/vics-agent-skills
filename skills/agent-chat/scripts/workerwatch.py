@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""One independent watchdog pass over agent-chat workers."""
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import codexd
+import keepalive
+
+
+CHAT = Path(__file__).resolve().with_name("agent-chat")
+SESS_SCRIPTS = CHAT.parents[2] / "sess" / "scripts"
+MAX_IDLE = 48 * 3600
+WAIT_LIMIT = 10 * 60
+TAIL_BYTES = 2_000_000
+AGENT = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ROOM = re.compile(r"-?[A-Za-z0-9][A-Za-z0-9_-]{0,128}")
+SESSION = re.compile(r"[A-Za-z0-9_-]+")
+LIVE = {"idle", "busy", "waiting"}
+ENDED = {"end_turn", "stop_sequence", "max_tokens"}
+CHAT_SENDER = re.compile(r"^\[#[^\]\n]+\] \[[^\]\n]+\] ([a-z0-9_-]+)(?: → you)?: ", re.M)
+CLAUDE_PEER_PREFIX = "Another Claude session sent a message:"
+
+
+def object_at(path):
+    value = keepalive.read_json(path, {})
+    return value if isinstance(value, dict) else {}
+
+
+def epoch(value):
+    return keepalive.parse_ts(value) or 0
+
+
+def json_lines(path, tail=None):
+    try:
+        incoming = path.open("rb")
+    except FileNotFoundError:
+        return
+    with incoming:
+        if tail is not None and (size := os.fstat(incoming.fileno()).st_size) > tail:
+            incoming.seek(size - tail)
+            incoming.readline()
+        for number, line in enumerate(incoming, 1):
+            if not line.endswith(b"\n"):
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield number, row
+
+
+@dataclass
+class Turn:
+    start: float = 0
+    end: float = 0
+    last: str = ""
+    error: str = ""
+    error_at: float = 0
+
+    def fail(self, text, stamp):
+        if text:
+            self.error, self.error_at = text, stamp
+
+
+def real_prompt(text):
+    text = text.strip()
+    if text.startswith(CLAUDE_PEER_PREFIX):
+        text = text[len(CLAUDE_PEER_PREFIX):].lstrip()
+    if not text or text.startswith((keepalive.MARKER, "<task-notification>")):
+        return False
+    if text.startswith("watchdog:") and "read: agent-chat read" in text:
+        return False
+    if text.startswith("📨 agent-chat ("):
+        senders = CHAT_SENDER.findall(text)
+        if senders and all(sender == "watchdog" for sender in senders):
+            return False
+    return True
+
+
+def read_turns(path, cli):
+    # Keep the actual last turn for liveness/diagnostics and the last real
+    # work turn for silent-idle. Ignoring just a prompt lets its reply finish
+    # or overwrite the previous work turn.
+    turn = Turn()
+    work = None
+    codex_started = False
+    if not path:
+        return turn, work
+    for _, row in json_lines(Path(path), TAIL_BYTES):
+        stamp = epoch(row.get("timestamp"))
+        if not stamp or row.get("isSidechain"):
+            continue
+        kind = row.get("type")
+        if cli == "codex":
+            payload = row.get("payload") or {}
+            event = payload.get("type")
+            if kind == "event_msg" and event == "user_message":
+                if not turn.start or turn.end:
+                    turn = Turn(start=stamp)
+                    codex_started = False
+                if real_prompt(payload.get("message") or ""):
+                    work = turn
+            elif kind == "event_msg":
+                if event in ("task_started", "turn_started"):
+                    if codex_started or not turn.start or turn.end:
+                        turn = Turn(start=stamp)
+                    codex_started = True
+                elif event in ("task_complete", "turn_completed", "turn_aborted"):
+                    turn.end = stamp
+                    if payload.get("last_agent_message"):
+                        turn.last = payload["last_agent_message"]
+                elif event == "agent_message":
+                    turn.last = payload.get("message") or turn.last
+                elif event == "error":
+                    if not payload.get("will_retry"):
+                        turn.fail(payload.get("message"), stamp)
+            elif kind == "response_item" and event == "message" and payload.get("role") == "assistant":
+                turn.last = " ".join(block.get("text", "") for block in payload.get("content") or []
+                                     if block.get("type") == "output_text") or turn.last
+            continue
+        msg = row.get("message") or {}
+        content = msg.get("content")
+        if kind == "user":
+            is_result = isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+            peer = (row.get("origin") or {}).get("kind") == "peer"
+            if is_result or (row.get("isMeta") and not (row.get("turnOrigin") or peer)):
+                continue
+            prompt = real_prompt(keepalive.prompt_text(content))
+            if not turn.start or turn.end or turn.error or not prompt or turn is not work:
+                turn = Turn(start=stamp)
+            if prompt:
+                work = turn
+        elif kind == "assistant":
+            if msg.get("model") == "<synthetic>":
+                if row.get("isApiErrorMessage"):
+                    turn.fail(keepalive.text_of(content), stamp)
+                continue
+            turn.last = keepalive.text_of(content) or turn.last
+            if msg.get("stop_reason") in ENDED:
+                turn.end = stamp
+                turn.error, turn.error_at = "", 0
+    return turn, work
+
+
+@dataclass
+class SessionState:
+    status: str
+    cwd: str = ""
+    path: str = ""
+    detail: str = ""
+    since: float = 0
+    proc_start: float = 0
+
+
+class Sessions:
+    def __init__(self, claude_home):
+        self.home = claude_home
+        self.holders = defaultdict(list)
+        for record in keepalive.live_sessions(claude_home):
+            self.holders[record["sessionId"]].append(record)
+        self.rpc = None
+        self.daemon_failed = False
+
+    def close(self):
+        if self.rpc:
+            self.rpc.s.close()
+
+    def get(self, agent, refresh=False):
+        sid, cli = agent["session_id"], agent.get("cli") or "claude"
+        if cli == "codex":
+            if agent.get("delivery") != "codexd" or self.daemon_failed:
+                return SessionState("unknown")
+            try:
+                if self.rpc is None:
+                    self.rpc = codexd.RPC()
+                    self.rpc.s.settimeout(8)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError):
+                self.daemon_failed = True
+                return SessionState("unknown")
+            try:
+                thread = self.rpc.call("thread/read", {"threadId": sid, "includeTurns": False})["thread"]
+            except OSError:
+                self.daemon_failed = True
+                return SessionState("unknown")
+            except (ValueError, RuntimeError, KeyError):
+                return SessionState("unknown")
+            status = thread.get("status") or {}
+            flags = [flag for flag in status.get("activeFlags") or [] if "waiting" in flag.lower()]
+            state = {"active": "waiting" if flags else "busy", "idle": "idle",
+                     "notLoaded": "stopped", "systemError": "dead"}.get(status.get("type"), "unknown")
+            path = thread.get("path") or ""
+            if codexd.archived(thread):
+                state = "archived"
+            return SessionState(state, thread.get("cwd") or "", path, ", ".join(sorted(flags)),
+                                thread.get("updatedAt") or 0)
+        if cli != "claude":
+            return SessionState("unknown")
+        holders = self.holders[sid]
+        if refresh:
+            holders = [record for record in keepalive.live_sessions(self.home) if record["sessionId"] == sid]
+        if len(holders) > 1:
+            return SessionState("unknown")
+        record = holders[0] if holders else {}
+        cwd = record.get("cwd") or agent.get("cwd") or ""
+        path = self.home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / (sid + ".jsonl")
+        if not path.is_file():
+            path = next(self.home.glob(f"projects/*/{sid}.jsonl"), None)
+        if record:
+            state = record.get("status") or "unknown"
+            if state == "shell":
+                state = "idle" if record.get("kind") == "bg" and path and keepalive.turn_ended(path) else "busy"
+            return SessionState(state, cwd, path, record.get("waitingFor") or "",
+                                proc_start=record.get("_proc_start", 0))
+        # A missing holder is authoritative for a registered background job.
+        # With a terminal registration alone, absence might mean missing hooks.
+        if agent.get("term_backend") == "bg":
+            job_id = agent.get("term_addr") or ""
+            job = object_at(self.home / "jobs" / job_id / "state.json") if SESSION.fullmatch(job_id) else {}
+            if job.get("sessionId") != sid:
+                job = {}
+            return SessionState("stopped", cwd, path, job.get("detail") or "")
+        return SessionState("unknown", cwd, path)
+
+
+def lifecycle(path, claude_home, claude_ids, live):
+    try:
+        data = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    entries = dict(data.get("lineages") or {})
+    entries.update(data.get("branches") or {})
+    current = {entry["current"]: entry for entry in entries.values() if entry.get("current")}
+    if SESS_SCRIPTS.is_dir() and claude_ids and any(not key.startswith("codex:") for key in entries):
+        # Use the same read-only branch logic as sess, including fork splits.
+        # StateStore.view() would also migrate or write state.
+        if str(SESS_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SESS_SCRIPTS))
+        from sess_branches import branch_ids, transcript_facts
+        tracked = set(entries) | set(current)
+        facts = transcript_facts(claude_ids | tracked, claude_home=claude_home)
+        ids, _, _, _ = branch_ids(facts, live=live, tracked=tracked, splits=data.get("splits") or (),
+                                   links=data.get("links"))
+        entries.update({sid: entries[bid] for sid, bid in ids.items() if bid in entries})
+    entries.update(current)
+    return entries
+
+
+def registration(base, name):
+    if not isinstance(name, str) or not AGENT.fullmatch(name):
+        return {}
+    reg = object_at(base / "registry" / (name + ".json"))
+    sid = reg.get("session_id")
+    if reg.get("name") != name or not isinstance(sid, str) or not SESSION.fullmatch(sid):
+        return {}
+    return reg
+
+
+def session_key(sid, cli):
+    return "codex:" + sid if cli == "codex" else sid
+
+
+def sess_entry(entries, agent):
+    return entries.get(session_key(agent["session_id"], agent.get("cli")), {})
+
+
+def inactive(entries, agent):
+    return sess_entry(entries, agent).get("state") in {"parked", "done", "archived", "stopped"}
+
+
+def worker_role(spawn, child_dir, parent_dir, entry):
+    role = entry.get("role")
+    if role in {"worker", "session"}:
+        return role == "worker"
+    role = spawn.get("role") or "auto"
+    if role == "worker":
+        return True
+    if spawn.get("explicit") or spawn.get("backfilled"):
+        return False
+    return bool(parent_dir and (child_dir == parent_dir or child_dir.startswith(parent_dir.rstrip("/") + "/")))
+
+
+@dataclass(frozen=True)
+class Report:
+    room: str
+    line: int
+    stamp: float
+
+    @property
+    def signature(self):
+        return [self.room, self.line, self.stamp]
+
+
+def parent_rooms(parent):
+    return [room for room in parent.get("rooms") or [] if isinstance(room, str) and ROOM.fullmatch(room)]
+
+
+def read_mailbox(base, parent):
+    """Index the latest qualifying report by sender across the parent's joined rooms."""
+    cursors, reports = {}, {}
+    name = parent["name"]
+    for room in parent_rooms(parent):
+        try:
+            cursors[room] = int((base / "cursors" / f"{name}@{room}").read_text().split(":", 1)[0])
+        except (FileNotFoundError, ValueError):
+            cursors[room] = 0
+        for number, row in json_lines(base / "rooms" / (room + ".jsonl")):
+            sender, recipient = row.get("from"), row.get("to")
+            if recipient != name and (recipient != "*" or room != parent.get("home_room")):
+                continue
+            if not isinstance(sender, str) or not AGENT.fullmatch(sender):
+                continue
+            stamp = epoch(row.get("ts"))
+            previous = reports.get(sender)
+            if stamp and (not previous or (stamp, number, room) >= (previous.stamp, previous.line, previous.room)):
+                reports[sender] = Report(room, number, stamp)
+    return cursors, reports
+
+
+def push_mail(base, parent):
+    sid, name = parent["session_id"], parent["name"]
+    if parent.get("cli") == "codex":
+        cmd = [sys.executable, str(CHAT.with_name("codexd.py")), "mail", str(base), name, sid, "1", "idle-only"]
+    else:
+        cmd = ["/bin/bash", str(CHAT), "_watchdog-push", name, sid]
+    return subprocess.run(cmd, env={**os.environ, "AGENT_CHAT_HOME": str(base)}, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=30).returncode
+
+
+def classify(base, text):
+    if not text:
+        return "", ""
+    result = subprocess.run(["/bin/bash", str(CHAT), "_watchdog-classify"], input=text, text=True,
+                            env={**os.environ, "AGENT_CHAT_HOME": str(base)}, capture_output=True, timeout=5)
+    kind, _, line = result.stdout.strip().partition("\t")
+    return kind, line
+
+
+def last_line(text):
+    lines = str(text or "").strip().splitlines()
+    return lines[-1].strip()[:180] if lines else "unavailable"
+
+
+def waiting_stamp(base, name, earliest, now):
+    try:
+        status, stamp = (base / "status" / name).read_text().split()
+        stamp = int(stamp)
+    except (FileNotFoundError, ValueError):
+        return 0
+    return stamp if status == "waiting" and int(earliest) <= stamp <= now else 0
+
+
+def warm_prompt_cache(parent, live, now):
+    # Claude request telemetry is the same evidence keepalive uses. When
+    # warmth can't be established (including Codex), leave the notice in-room.
+    if parent.get("cli") == "codex" or not live.path:
+        return False
+    try:
+        facts = keepalive.scan_transcript(live.path, live.proc_start, tail_bytes=4_000_000)
+    except (OSError, ValueError):
+        return False
+    if not facts["exact"] or not facts["fresh"] or any(facts[key] for key in ("in_flight", "cmd_after", "stripped")):
+        return False
+    return 0 <= now - facts["req_sent"] <= keepalive.CFG["WINDOW_MAX"] * 60
+
+
+class Watchdog:
+    def __init__(self, base, claude_home, now, dry):
+        self.base, self.now, self.dry = base, now, dry
+        self.dry_notices = 0
+        self.state_path = base / "workerwatch-sent.json"
+        self.lifecycle_path = Path(os.environ.get("SESS_DIR") or claude_home / "sess") / "state.json"
+        self.state = object_at(self.state_path)
+        self.sessions = Sessions(claude_home)
+        self.mailboxes = {}
+        self.parents = {}
+        self.agents = defaultdict(list)
+        for path in (base / "registry").glob("*.json"):
+            reg = registration(base, path.stem)
+            if reg:
+                self.agents[session_key(reg["session_id"], reg.get("cli"))].append(reg)
+        self.claude_ids = {key for key in self.agents if not key.startswith("codex:")}
+        self.lifecycle_stamp = None
+        self.entries = {}
+        self.refresh_lifecycle()
+
+    def refresh_lifecycle(self):
+        try:
+            stat = self.lifecycle_path.stat()
+            stamp = (stat.st_ino, stat.st_mtime_ns)
+        except FileNotFoundError:
+            stamp = None
+        if stamp != self.lifecycle_stamp:
+            self.entries = lifecycle(self.lifecycle_path, self.sessions.home, self.claude_ids, self.sessions.holders)
+            self.lifecycle_stamp = stamp
+
+    def save(self):
+        if not self.dry:
+            keepalive.write_json(str(self.state_path), self.state)
+
+    def log(self, message):
+        if self.dry:
+            print(message)
+        else:
+            with (self.base / "workerwatch.log").open("a") as out:
+                print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}", file=out)
+
+    def parent_status(self, parent):
+        sid = parent["session_id"]
+        if sid not in self.parents:
+            self.parents[sid] = self.sessions.get(parent)
+        return self.parents[sid]
+
+    def find_parent(self, by):
+        named = registration(self.base, by.get("name"))
+        sid = by.get("session_id")
+        if not sid:
+            return named
+        key = session_key(sid, by.get("cli"))
+        if named and key == session_key(named["session_id"], named.get("cli")):
+            return named
+        matches = self.agents.get(key, [])
+        if len(matches) == 1:
+            return matches[0]
+        # A registered name can move to a verified continuation of the same branch.
+        if named and key in self.entries and self.entries[key] is sess_entry(self.entries, named):
+            return named
+        return {}
+
+    def unread(self, parent, live, report):
+        name, room = parent["name"], report.room
+        count, _ = codexd.cursor_position(self.base / "cursors" / f"{name}@{room}")
+        if report.line > count:
+            return True
+        if parent.get("cli") != "codex" or live.status != "idle":
+            return False
+        turn, _ = read_turns(live.path, "codex")
+        return codexd.mail_waiting_for_wake(self.base, name, parent["session_id"], room, report.line, turn.start)
+
+    def notify(self, parent, notices, seen):
+        name, sid = parent["name"], parent["session_id"]
+        room = parent.get("home_room")
+        if room not in parent_rooms(parent):
+            return
+        path = self.base / "rooms" / (room + ".jsonl")
+        # One room append per notice, separate from delivery. If a pass dies after the
+        # append, the room remains the durable copy and prevents a duplicate notice.
+        existing = {row.get("watchdog_id") for _, row in json_lines(path) if row.get("from") == "watchdog"}
+        self.refresh_lifecycle()
+        if registration(self.base, name) != parent or inactive(self.entries, parent):
+            return
+        live = self.sessions.get(parent, refresh=True)
+        if live.status not in LIVE:
+            return
+        notices = [notice for notice in notices if not notice[-1] or self.unread(parent, live, notice[-1])]
+        if not notices:
+            return
+        priority = any(condition != "silent" for condition, *_ in notices)
+        if self.dry:
+            wake = live.status == "idle" and (priority or warm_prompt_cache(parent, live, self.now))
+        for condition, sig, message, marker, _ in notices:
+            if self.dry:
+                self.log(f"would alert {name} ({'wake' if wake else 'store quietly'}): {message}")
+                self.dry_notices += 1
+                continue
+            if marker not in existing:
+                record = {"ts": datetime.fromtimestamp(self.now, timezone.utc).isoformat(), "from": "watchdog",
+                          "to": name, "msg": f"watchdog: {message}. read: agent-chat read", "watchdog_id": marker}
+                with path.open("ab", buffering=0) as out:
+                    out.write((json.dumps(record, ensure_ascii=False) + "\n").encode())
+                    os.fsync(out.fileno())
+            seen[condition] = sig
+            self.log(f"alert {name} [{sid[:8]}]: {condition}")
+        self.refresh_lifecycle()
+        if not self.dry and registration(self.base, name) == parent and not inactive(self.entries, parent):
+            current = self.sessions.get(parent, refresh=True)
+            if current.status == "idle" and (priority or warm_prompt_cache(parent, current, self.now)):
+                rc = push_mail(self.base, parent)
+                if rc not in (0, 1):
+                    self.log(f"delivery to {name} returned {rc}; alert stored in #{room}")
+        self.save()
+
+    def check(self, path):
+        spawn = object_at(path)
+        born = epoch(spawn.get("at"))
+        sid = spawn.get("session_id")
+        name = spawn.get("name")
+        if (not born or sid != path.stem or not SESSION.fullmatch(path.stem)
+                or not isinstance(name, str) or not AGENT.fullmatch(name)):
+            return
+        by = spawn.get("spawned_by") or {}
+        parent = self.find_parent(by)
+        if not parent or inactive(self.entries, parent):
+            return
+        if parent["name"] == name or parent["session_id"] == sid:
+            return
+        reg = registration(self.base, name)
+        if reg and reg["session_id"] != sid:
+            return  # the worker's name now belongs to another task/session
+        if not reg:
+            reg = {"name": name, "session_id": sid, "cli": spawn.get("cli"), "cwd": spawn.get("dir")}
+            if spawn.get("placement") == "bg":
+                reg.update(delivery="codexd", term_backend="bg")
+        if inactive(self.entries, reg):
+            return
+        parent_live = self.parent_status(parent)
+        if parent_live.status not in LIVE:
+            return
+        live = self.sessions.get(reg)
+        if not worker_role(spawn, live.cwd or spawn.get("dir") or "", parent_live.cwd or parent.get("cwd"),
+                           sess_entry(self.entries, reg)):
+            return
+        tracked = self.state.setdefault(sid, {})
+        previous = tracked.get("status")
+        if live.status == "unknown" and previous in LIVE and reg.get("cli") == "claude":
+            # A previously verified holder disappeared. An ambiguous holder is
+            # still a live claimant and is insufficient proof of a dead worker.
+            if not self.sessions.holders[sid]:
+                live.status = "dead"
+        if live.status not in LIVE | {"dead", "stopped"}:
+            return
+        turn, work = read_turns(live.path, reg.get("cli"))
+        if live.status in {"busy", "waiting"} and previous not in {"busy", "waiting"}:
+            tracked["busy_since"] = self.now
+        if live.status == "waiting":
+            stamp = waiting_stamp(self.base, name, max(born, turn.start), self.now)
+            spell = [turn.start, live.detail, stamp]
+            if previous != "waiting" or tracked.get("waiting_spell") != spell:
+                tracked.update(wait_since=stamp or self.now, waiting_spell=spell)
+        if live.status != previous:
+            tracked.update(status=live.status, state_since=self.now)
+        start = turn.start or tracked.get("busy_since", 0)
+        if live.status in {"idle", "dead", "stopped"}:
+            activity = max(born, turn.start, turn.end, turn.error_at, live.since, tracked.get("busy_since", 0))
+            if self.now - activity > MAX_IDLE:
+                return
+
+        if parent["name"] not in self.mailboxes:
+            self.mailboxes[parent["name"]] = read_mailbox(self.base, parent)
+        cursors, reports = self.mailboxes[parent["name"]]
+        report = reports.get(name)
+        if report and int(report.stamp) < int(born):
+            report = None
+        reported = report and (not start or int(report.stamp) >= int(start))
+        seen = tracked.setdefault("sent", {})
+        notices = []
+
+        def alert(condition, sig, message, report=None):
+            if seen.get(condition) != sig:
+                marker = json.dumps([sid, parent["session_id"], condition, sig], separators=(",", ":"))
+                notices.append((condition, sig, message, marker, report))
+
+        if live.status == "idle":
+            if report and (report.line > cursors[report.room] or self.unread(parent, parent_live, report)):
+                alert("report", report.signature, f"{name} has an unread report", report)
+            if (work and work.end and int(work.start) >= int(born) and self.now - work.end <= MAX_IDLE
+                    and (not report or int(report.stamp) < int(work.start))):
+                alert("silent", work.start, f"{name} went idle without reporting (last line: {last_line(work.last)})")
+        if live.status == "waiting" and self.now - tracked["wait_since"] > WAIT_LIMIT:
+            reason = last_line(live.detail) if live.detail else "a dialog or approval"
+            alert("waiting", tracked["wait_since"], f"{name} has been waiting over 10 min for {reason}")
+        if live.status in {"dead", "stopped"} and not reported:
+            alert("stopped", tracked["state_since"], f"{name} {live.status} before reporting; inspect: agent-chat status {name}")
+        if live.status not in {"busy", "waiting"}:
+            kind, line = classify(self.base, turn.error or live.detail)
+            if kind in {"error", "limit"}:
+                label = "hit a usage limit" if kind == "limit" else "encountered a stream error"
+                alert(kind, start or turn.error_at or tracked["state_since"],
+                      f"{name} {label} ({last_line(line)})")
+        if notices:
+            self.notify(parent, notices, seen)
+
+    def run(self):
+        try:
+            folder = self.base / "spawns"
+            paths = {path.stem: path for path in folder.glob("*.json")}
+            for path in folder.glob("by-session/*.json"):
+                paths.setdefault(path.stem, path)
+            self.state = {sid: value for sid, value in self.state.items() if sid in paths and isinstance(value, dict)}
+            for path in paths.values():
+                try:
+                    self.check(path)
+                except Exception as error:
+                    self.log(f"could not process {path.stem}: {type(error).__name__}: {error}")
+            self.save()
+            if self.dry:
+                self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records")
+        finally:
+            self.sessions.close()
+
+
+def run(base=None, claude_home=None, *, now=None, dry=False):
+    base = Path(base or keepalive.BASE)
+    claude_home = Path(claude_home or keepalive.CC)
+    if (base / "workerwatch.off").exists():
+        if dry:
+            print("workerwatch dry run: paused")
+        return
+    if not (base / "spawns").is_dir():
+        if dry:
+            print("workerwatch dry run: no spawn records")
+        return
+    now = time.time() if now is None else now
+    if dry:
+        Watchdog(base, claude_home, now, True).run()
+        return
+    with (base / "workerwatch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        Watchdog(base, claude_home, now, False).run()
+
+
+if __name__ == "__main__":
+    run(dry="--dry-run" in sys.argv)

@@ -244,7 +244,7 @@ def cmd_install(args):
     with open(PLIST, "wb") as f:
         plistlib.dump({
             "Label": LABEL,
-            "ProgramArguments": [py, os.path.realpath(__file__)],
+            "ProgramArguments": [py, os.path.realpath(__file__), "--workerwatch"],
             "StartInterval": 300,
             "RunAtLoad": True,
             "EnvironmentVariables": {"AGENT_CHAT_HOME": BASE, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
@@ -289,8 +289,8 @@ def session_record(path):
     return r
 
 
-def live_sessions():
-    for f in glob.glob(os.path.join(CC, "sessions", "*.json")):
+def live_sessions(claude_home=None):
+    for f in glob.glob(os.path.join(claude_home or CC, "sessions", "*.json")):
         try:
             r = session_record(f)
         except Exception:  # one malformed record never stops discovery
@@ -703,6 +703,21 @@ def main():
         return cmd_install(sys.argv[1:])
     dry = "--dry-run" in sys.argv
     verbose = dry or "--verbose" in sys.argv
+    try:
+        run_keepalive(dry, verbose)
+    finally:
+        if "--workerwatch" in sys.argv:
+            # The installed job drives both passes. Either can be paused independently.
+            try:
+                import workerwatch
+                workerwatch.run(BASE, CC, dry=dry)
+            except Exception as error:
+                worker_log = os.path.join(BASE, "workerwatch.log")
+                with open(worker_log, "a") as out:
+                    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] pass failed: {error}", file=out)
+
+
+def run_keepalive(dry, verbose):
     if dry and "--any-age" in sys.argv:  # test aid: show the full decision for every session, ignoring cache age
         CFG["WINDOW_MIN"], CFG["WINDOW_MAX"] = 0, 10**9
     if os.path.exists(KILL) and not dry:

@@ -82,6 +82,10 @@ agent-chat handles these through Claude Code's own records rather than a pane: `
 
 **Who spawned whom.** `spawn` writes `~/.claude/agent-chat/spawns/<child-session-id>.json` once the child ID is known. The record includes `session_id`, `role`, and `spawned_by:{name, session_id, cli}`. When the launcher can't get the child ID directly, the kickoff passes a one-time registration token. Pass **`--worker`** to nest a helper under you in sess. Pass **`--session`** for an independent session shown as “started by” you. The default `auto` treats children in your folder or its subfolders as workers.
 
+When a worker finishes or gets blocked, report directly to the parent with
+`agent-chat send --to <parent> "<result or blocker>"`. Never add `--quiet` to a
+worker report. The `--worker` kickoff includes this instruction.
+
 ## Terminal backends
 
 Each agent's terminal is an iTerm2 session or tmux pane. `agent-chat whereami` shows this session's CLI, id and resolved terminal. Codex requires a unique current thread id in its terminal title (setup below); its daemon's environment and tty ancestry are never used to select a pane. Claude Code uses its own tty ancestry, with its pid/session file checked before control. OpenCode's API delivers mail independently of its terminal binding; re-register after moving or switching its TUI.
@@ -179,6 +183,26 @@ That turn only reads the cache (~$0.15 at 760k on Opus 5.5) and resets the timer
   It re-checks everything at the moment of sending and reserves the ping first, so a session gets at most one ping per request.
 
 `agent-chat keepalive --dry-run` shows the decision for every live session (`--any-age` ignores the time window). Log: `~/.claude/agent-chat/keepalive.log`. Pause: `touch ~/.claude/agent-chat/keepalive.off`. Measured ping: reply "ok", 4 output tokens, no tools, ~600 tokens written. Sessions need `"crossSessionInbound": "accept"` (or a prompting permission mode) to receive it.
+
+## Worker watchdog
+
+The keepalive LaunchAgent also runs the worker watchdog every five minutes.
+Run `agent-chat keepalive install` to refresh an older LaunchAgent. The
+watchdog follows agent-chat spawn records and sends notices as `watchdog` to
+registered, live parents when a worker ends its turn with an unread report,
+ends a turn without reporting, waits more than ten minutes, stops before
+reporting, or hits a recognized usage limit or stream error.
+
+An idle parent receives mail through the Claude inbox or Codex queue. A busy
+parent can read the stored notice at its next turn boundary. Silent-idle notices
+require a finished work turn. Keepalive pings and watchdog-only prompts do not
+count. If the parent's cache warmth cannot be verified, a silent-idle notice is
+stored for the next turn. Unread reports and attention notices can still wake
+an idle parent. Signatures in
+`~/.claude/agent-chat/workerwatch-sent.json` deduplicate notices. Workers idle
+for more than 48 hours are ignored. To pause only this pass, create
+`~/.claude/agent-chat/workerwatch.off`. Its log is
+`~/.claude/agent-chat/workerwatch.log`.
 
 ## Remote control (screen + type + key)
 

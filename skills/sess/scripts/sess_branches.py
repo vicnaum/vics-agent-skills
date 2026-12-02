@@ -149,11 +149,11 @@ def _read_fact(path, signature, sidecar, sidecar_signature):
     return dict(parent=parent, continuation=continuation, birth=birth, mtime=mtime / 1e9)
 
 
-def transcript_facts(sids, paths=()):
+def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME):
     """Index all forks in the selected projects, even if a kept branch has aged out."""
     if not sids and not paths:
         return {}
-    indexed = {p.stem: p for p in (CLAUDE_HOME / "projects").glob("*/*.jsonl") if SESSION_ID.fullmatch(p.stem)}
+    indexed = {p.stem: p for p in (claude_home / "projects").glob("*/*.jsonl") if SESSION_ID.fullmatch(p.stem)}
     indexed.update((p.stem, p) for p in map(Path, paths))
     dirs = {indexed[sid].parent for sid in sids if sid in indexed}
     dirs.update(Path(p).parent for p in paths)

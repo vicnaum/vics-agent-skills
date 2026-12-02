@@ -1,0 +1,429 @@
+"""Worker watchdog fixtures. No app-server connections, inbox sockets or live agents."""
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import plistlib
+from subprocess import CompletedProcess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import workerwatch as watch
+from test_terminal_ownership import FixtureCase, OTHER, TID
+
+
+class WorkerWatchTest(unittest.TestCase):
+    now = 1_800_000_000
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name) / 'chat'
+        self.claude = Path(scratch.name) / '.claude'
+        for folder in ('registry', 'spawns', 'rooms', 'cursors', 'status'):
+            (self.base / folder).mkdir(parents=True)
+        self.parent = dict(name='lead', cli='claude', session_id='parent', cwd='/project',
+                           home_room='project', rooms=['project', 'general'])
+        self.worker = dict(name='kid', cli='claude', session_id='child', cwd='/project/sub',
+                           home_room='sub', rooms=['sub', 'general'], term_backend='bg')
+        self.spawn = dict(name='kid', session_id='child', cli='claude', role='auto', dir='/project/sub',
+                          at=self.stamp(-500), spawned_by={'name': 'lead', 'session_id': 'parent', 'cli': 'claude'})
+        self.records = [dict(sessionId='parent', cwd='/project', status='idle'),
+                        dict(sessionId='child', cwd='/project/sub', status='idle', kind='bg')]
+        self.threads = {}
+        self.rpc = self.enterContext(patch.object(watch.codexd, 'RPC')).return_value
+        self.rpc.call.side_effect = lambda method, args: {'thread': self.threads[args['threadId']]}
+        self.enterContext(patch.dict('os.environ', {'SESS_DIR': str(self.claude / 'sess')}))
+        self.put(self.base / 'registry/lead.json', self.parent)
+        self.put(self.base / 'registry/kid.json', self.worker)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.turn(-300, -20)
+        self.parent_cache(-40)
+
+    def stamp(self, offset):
+        return datetime.fromtimestamp(self.now + offset, timezone.utc).isoformat()
+
+    def put(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+    def parent_cache(self, request_at):
+        path = self.claude / 'projects/-project/parent.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {'type': 'api-request', 'id': 'parent-request', 'timestamp': self.stamp(request_at)},
+            {'type': 'assistant', 'requestRef': 'parent-request', 'timestamp': self.stamp(request_at + 1),
+             'message': {'model': 'claude-test', 'usage': {'input_tokens': 100}, 'content': []}},
+        ]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+    def turn(self, start, end, prompt='Do the work', reply='Last useful line.', **prompt_meta):
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as f:
+            f.write(json.dumps({'type': 'user', 'timestamp': self.stamp(start),
+                                'message': {'content': prompt}, **prompt_meta}) + '\n')
+            if end is not None:
+                f.write(json.dumps({'type': 'assistant', 'timestamp': self.stamp(end), 'message': {
+                    'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': reply}]}}) + '\n')
+
+    def mail(self, offset, to='lead', room='general', message='finished'):
+        with (self.base / 'rooms' / f'{room}.jsonl').open('a') as f:
+            f.write(json.dumps({'ts': self.stamp(offset), 'from': 'kid', 'to': to, 'msg': message}) + '\n')
+
+    def notices(self):
+        path = self.base / 'rooms/project.jsonl'
+        if not path.exists():
+            return []
+        return [r['msg'] for r in map(json.loads, path.read_text().splitlines()) if r['from'] == 'watchdog']
+
+    def run_watch(self, elapsed=0, dry=False):
+        with patch.object(watch.keepalive, 'live_sessions', side_effect=lambda home: iter(self.records)), \
+             patch.object(watch, 'push_mail', return_value=0) as push:
+            watch.run(self.base, self.claude, now=self.now + elapsed, dry=dry)
+        return [call.args[1]['session_id'] for call in push.call_args_list]
+
+    def test_latest_unread_report_in_a_shared_room_wakes_once(self):
+        self.mail(-100)
+        self.mail(-30)
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertEqual(self.run_watch(300), [])
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn('read: agent-chat read', self.notices()[0])
+        self.mail(301)
+        self.assertEqual(self.run_watch(310), ['parent'])
+
+    def test_already_read_report_and_other_recipient(self):
+        self.mail(-200)
+        self.mail(-50, to='somebody-else')
+        (self.base / 'cursors/lead@general').write_text('1')
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_parent_home_room_broadcast_counts_as_report(self):
+        self.mail(-200, to='*', room='project')
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('unread report', self.notices()[0])
+
+    def test_silent_idle_is_reported_once_per_busy_spell(self):
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertEqual(self.run_watch(300), [])
+        self.assertIn('went idle without reporting (last line: Last useful line.)', self.notices()[0])
+        self.turn(400, 420)
+        self.assertEqual(self.run_watch(600), ['parent'])
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_keepalive_reply_does_not_finish_an_interrupted_work_spell(self):
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        path.write_text('')
+        self.turn(-300, None)
+        self.turn(-30, -20, 'Another Claude session sent a message:\n\n[agent-chat keepalive] Check in.',
+                  'KEEPALIVE: stop')
+        self.run_watch()
+        self.assertEqual(self.notices(), [])
+
+    def test_maintenance_after_report_does_not_create_a_new_silent_spell(self):
+        self.mail(-200)
+        (self.base / 'cursors/lead@general').write_text('1')
+        self.turn(10, 20, '[agent-chat keepalive] Check in.', 'KEEPALIVE: stop')
+        self.run_watch(30)
+        self.turn(40, 50, '📨 agent-chat (kid):\n[#sub] [2026-01-01 10:00] watchdog → you: '
+                  'watchdog: another worker needs attention. read: agent-chat read', 'I will check.')
+        self.run_watch(60)
+        self.assertEqual(self.notices(), [])
+
+    def test_seen_busy_without_real_prompt_does_not_report_silent_idle(self):
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        path.write_text('')
+        self.turn(-40, None, '[agent-chat keepalive] Check in.')
+        self.records[-1]['status'] = 'busy'
+        self.run_watch()
+        self.records[-1]['status'] = 'idle'
+        self.turn(-40, 20, '[agent-chat keepalive] Check in.', 'KEEPALIVE: stop')
+        self.run_watch(30)
+        self.assertEqual(self.notices(), [])
+
+    def test_cold_parent_silent_notice_is_stored_without_wake(self):
+        self.parent_cache(-3601)
+        self.assertEqual(self.run_watch(), [])
+        self.assertIn('went idle without reporting', self.notices()[0])
+        self.assertEqual(self.run_watch(300), [])
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_silent_notice_rechecks_parent_cache_before_delivery(self):
+        sessions = watch.Sessions.get
+        fresh_checks = []
+
+        def parent_restarted_after_validation(sessions_self, agent, refresh=False):
+            state = sessions(sessions_self, agent, refresh=refresh)
+            if agent['name'] == 'lead' and refresh:
+                fresh_checks.append(state)
+                if len(fresh_checks) == 2:
+                    state.proc_start = self.now - 5
+            return state
+
+        with patch.object(watch.Sessions, 'get', parent_restarted_after_validation):
+            self.assertEqual(self.run_watch(), [])
+        self.assertIn('went idle without reporting', self.notices()[0])
+
+    def test_cold_parent_still_wakes_for_attention(self):
+        self.parent_cache(-3601)
+        self.records.pop()
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('stopped before reporting', self.notices()[0])
+
+    def test_cold_parent_still_wakes_for_unread_report(self):
+        self.parent_cache(-3601)
+        self.mail(-100)
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('has an unread report', self.notices()[0])
+
+    def test_mixed_watchdog_and_real_peer_prompt_can_start_a_spell(self):
+        self.mail(-200)
+        (self.base / 'cursors/lead@general').write_text('1')
+        self.turn(10, 20, '📨 agent-chat (kid):\n[#sub] [2026-01-01 10:00] watchdog → you: '
+                  'watchdog: check worker. read: agent-chat read\n'
+                  '[#sub] [2026-01-01 10:00] peer → you: Please investigate the failing build.',
+                  isMeta=True, origin={'kind': 'peer'})
+        self.run_watch(30)
+        self.assertIn('went idle without reporting', self.notices()[0])
+
+    def test_waiting_requires_more_than_ten_minutes_and_rearms(self):
+        self.records[-1].update(status='waiting', waitingFor='permission')
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.run_watch(600), [])
+        self.assertEqual(self.run_watch(601), ['parent'])
+        self.assertEqual(self.run_watch(700), [])
+        self.records[-1]['status'] = 'busy'
+        self.run_watch(800)
+        self.records[-1]['status'] = 'waiting'
+        self.run_watch(900)
+        self.assertEqual(self.run_watch(1501), ['parent'])
+
+    def test_stopped_unreported_worker_alerts_but_finished_worker_does_not(self):
+        self.records.pop()
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('stopped before reporting', self.notices()[0])
+        self.assertEqual(self.run_watch(300), [])
+        self.mail(350)
+        self.assertEqual(self.run_watch(400), [])
+
+    def test_archived_parent_or_worker_and_paused_pass(self):
+        state = self.claude / 'sess/state.json'
+        for alive in ('parent', 'child'):
+            self.put(state, {'branches': {alive: {'state': 'done'}}})
+            self.assertEqual(self.run_watch(), [])
+        self.put(state, {'branches': {}})
+        (self.base / 'workerwatch.off').touch()
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_stopped_parent_is_never_messaged(self):
+        self.records.pop(0)
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_dry_pass_does_not_send_or_consume_condition(self):
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            self.assertEqual(self.run_watch(dry=True), [])
+        self.assertEqual(self.notices(), [])
+        self.assertFalse((self.base / 'workerwatch.lock').exists())
+        self.assertIn('1 proposed notices from 1 spawn records', printed.getvalue())
+        self.assertEqual(self.run_watch(), ['parent'])
+
+    def test_auto_folder_boundary_and_explicit_session(self):
+        self.records[-1]['cwd'] = self.spawn['dir'] = '/project-other/child'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.assertEqual(self.run_watch(), [])
+        self.records[-1]['cwd'] = '/project'
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.assertEqual(self.run_watch(), [])
+
+    def test_stale_worker_is_ignored_even_with_unread_mail(self):
+        self.mail(-100)
+        self.assertEqual(self.run_watch(48 * 3600 + 1), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_find_registered_parent_by_spawn_session_id(self):
+        self.spawn['spawned_by']['name'] = ''
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.assertEqual(self.run_watch(), ['parent'])
+
+    def test_no_notice_when_parent_is_archived_between_scan_and_delivery(self):
+        read_mailbox = watch.read_mailbox
+
+        def archive_after_read(*args):
+            result = read_mailbox(*args)
+            self.put(self.claude / 'sess/state.json', {'branches': {'parent': {'state': 'done'}}})
+            return result
+
+        with patch.object(watch, 'read_mailbox', side_effect=archive_after_read):
+            self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_archived_claude_branch_suppresses_parent_continuation(self):
+        self.parent['session_id'] = self.records[0]['sessionId'] = TID
+        self.put(self.base / 'registry/lead.json', self.parent)
+        self.spawn['spawned_by']['session_id'] = TID
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        transcript = self.claude / 'projects/-project' / f'{TID}.jsonl'
+        self.put(transcript, {'sessionId': TID, 'forkedFrom': {'sessionId': OTHER, 'operation': 'rewind'}})
+        self.put(self.claude / 'sess/state.json', {'branches': {OTHER: {'state': 'done'}}})
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_waiting_hook_timestamp_counts_time_before_first_poll(self):
+        self.records[-1].update(status='waiting', waitingFor='permission')
+        self.turn(-2000, None)
+        self.spawn['at'] = self.stamp(-2500)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        (self.base / 'status/kid').write_text(f'waiting {self.now - 601}\n')
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('waiting over 10 min', self.notices()[0])
+
+    def set_codex(self, name, agent, records, kind='idle', archived=False):
+        agent.update(cli='codex', delivery='codexd')
+        self.put(self.base / 'registry' / f'{name}.json', agent)
+        sid = agent['session_id']
+        path = self.base / ('archived_sessions' if archived else 'sessions') / f'{sid}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w') as f:
+            for offset, event in records:
+                f.write(json.dumps({'type': 'event_msg', 'timestamp': self.stamp(offset), 'payload': event}) + '\n')
+        self.threads[sid] = {'id': sid, 'cwd': agent['cwd'], 'status': {'type': kind}, 'path': str(path),
+                             'updatedAt': self.now - 20}
+
+    def test_codex_worker_limit_and_stream_diagnostics_are_deduplicated(self):
+        self.spawn['cli'] = 'codex'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.mail(-100)  # isolate the diagnostic from silent-idle reporting
+        (self.base / 'cursors/lead@general').write_text('1')
+        for start, message, want in (
+                (-300, "You've hit your usage limit", 'hit a usage limit'),
+                (310, 'stream disconnected before completion', 'encountered a stream error')):
+            with self.subTest(message=message):
+                self.set_codex('kid', self.worker, [
+                    (start, {'type': 'task_started'}),
+                    (start + 8, {'type': 'error', 'message': message}),
+                    (start + 9, {'type': 'task_complete'})])
+                self.assertEqual(self.run_watch(max(0, start + 10)), ['parent'])
+                self.assertTrue(any(want in msg for msg in self.notices()))
+                self.assertEqual(self.run_watch(max(0, start + 10) + 60), [])
+
+    def test_codex_needs_real_user_prompt_for_silent_idle(self):
+        self.spawn['cli'] = 'codex'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        maintenance = '📨 agent-chat (kid):\n[#sub] [2026-01-01 10:00] watchdog → you: check worker'
+        for prompt in ('', maintenance):
+            self.set_codex('kid', self.worker, [
+                (-300, {'type': 'task_started'}),
+                (-299, {'type': 'user_message', 'message': prompt}),
+                (-290, {'type': 'task_complete'})])
+            self.assertEqual(self.run_watch(), [])
+            self.assertEqual(self.notices(), [])
+        self.set_codex('kid', self.worker, [
+            (-300, {'type': 'task_started'}),
+            (-299, {'type': 'user_message', 'message': 'Investigate the failing build.'}),
+            (-290, {'type': 'task_complete', 'last_agent_message': 'Found the failing test.'})])
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertIn('went idle without reporting (last line: Found the failing test.)', self.notices()[0])
+
+    def test_claude_api_error_is_classified_from_synthetic_message(self):
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        with path.open('a') as f:
+            f.write(json.dumps({'type': 'assistant', 'timestamp': self.stamp(-10), 'isApiErrorMessage': True,
+                                'message': {'model': '<synthetic>', 'content': 'API Error: rate_limit_error'}}) + '\n')
+        self.assertEqual(self.run_watch(), ['parent'])
+        self.assertTrue(any('hit a usage limit' in message for message in self.notices()))
+
+    def test_archived_codex_parent_is_ineligible_even_if_status_reads_idle(self):
+        self.set_codex('lead', self.parent, [], archived=True)
+        self.spawn['spawned_by']['cli'] = 'codex'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def queue_codex_mail(self, wake, stderr):
+        args = [str(self.base), 'lead', 'parent', wake]
+        with patch.object(watch.codexd, 'codex_bin', return_value='/fixture/codex'), \
+             patch.object(watch.codexd.subprocess, 'run', return_value=CompletedProcess([], 0, '', stderr)) as queue, \
+             patch.object(watch.codexd.time, 'time', return_value=self.now - 30), \
+             self.assertRaises(SystemExit) as result:
+            watch.codexd.cmd_mail(args, push=True)
+        self.assertEqual('--resume' in queue.call_args.args[0], wake == '1')
+        return result.exception.code
+
+    def test_codex_queued_report_can_wake_even_after_cursor_advanced(self):
+        self.set_codex('lead', self.parent, [(-400, {'type': 'task_started'})])
+        self.spawn['spawned_by']['cli'] = 'codex'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        for wake, stderr, status in (
+                ('0', '', 0), ('1', 'message was queued, but could not resume', 3)):
+            with self.subTest(wake=wake):
+                self.mail(-31)
+                self.assertEqual(self.queue_codex_mail(wake, stderr), status)
+                self.assertEqual(self.run_watch(), ['parent'])
+                self.assertEqual(self.run_watch(300), [])
+        self.assertEqual((self.base / 'cursors/lead@general').read_text(), '2\n')
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_codex_queued_report_with_a_later_parent_turn_is_stale(self):
+        self.set_codex('lead', self.parent, [(-20, {'type': 'task_started'}), (-10, {'type': 'task_complete'})])
+        self.spawn['spawned_by']['cli'] = 'codex'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.mail(-31)
+        self.assertEqual(self.queue_codex_mail('0', ''), 0)
+        self.assertEqual(self.run_watch(), [])
+        self.assertEqual(self.notices(), [])
+
+    def test_exiting_codex_parent_is_never_resumed_by_watchdog_mail(self):
+        self.set_codex('lead', self.parent, [], kind='notLoaded')
+        self.mail(-31)
+        args = [str(self.base), 'lead', 'parent', '1', 'idle-only']
+        with patch.object(watch.codexd.subprocess, 'run') as queue, self.assertRaises(SystemExit) as result:
+            watch.codexd.cmd_mail(args, push=True)
+        self.assertEqual(result.exception.code, 4)
+        queue.assert_not_called()
+        self.assertFalse((self.base / 'cursors/lead@general').exists())
+
+    def test_scheduled_watchdog_still_runs_when_keepalive_is_paused(self):
+        ka = watch.keepalive
+        paused = self.base / 'keepalive.off'
+        paused.touch()
+        with patch.multiple(ka, KILL=str(paused), BASE=str(self.base), CC=str(self.claude)), \
+             patch.object(sys, 'argv', [ka.__file__, '--workerwatch']), \
+             patch.object(watch.time, 'time', return_value=self.now), \
+             patch.object(watch, 'push_mail', return_value=0), \
+             patch.object(ka, 'live_sessions', side_effect=lambda home: iter(self.records)):
+            ka.main()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_keepalive_installer_adds_watchdog_to_existing_schedule(self):
+        ka = watch.keepalive
+        plist = self.base / 'LaunchAgents/com.agent-chat.keepalive.plist'
+        with patch.multiple(ka, PLIST=str(plist), BASE=str(self.base)), \
+             patch.object(ka.subprocess, 'run', return_value=CompletedProcess([], 0, '', '')) as launchctl:
+            ka.cmd_install(['install'])
+        job = plistlib.loads(plist.read_bytes())
+        self.assertEqual(job['StartInterval'], 300)
+        self.assertEqual(job['ProgramArguments'][-1], '--workerwatch')
+        self.assertEqual(launchctl.call_count, 2)
+
+
+class WorkerKickoffTest(FixtureCase):
+    def test_worker_kickoff_includes_plain_parent_dm(self):
+        result = self.shell('''
+export CLAUDE_CODE_SESSION_ID="$TID"
+make_reg
+bg_launch() { printf '%s\\n' "$2" >> "$TRACE"; echo abcd1234; }
+cmd_spawn kid --bg --worker --cmd claude --no-trust --prompt "Build this."
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('agent-chat send --to peer', self.trace.read_text())
+        self.assertIn('Never add --quiet', self.trace.read_text())

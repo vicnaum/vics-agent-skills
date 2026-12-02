@@ -98,12 +98,14 @@ REG="$BASE/registry"
 CUR="$BASE/cursors"
 JQ="/usr/bin/jq"
 
-mkdir -p "$ROOMS" "$REG" "$CUR"
-# migrate pre-rooms layout: the old single chat.jsonl becomes #general
-if [ -s "$BASE/chat.jsonl" ] && [ ! -e "$ROOMS/general.jsonl" ]; then
-  mv "$BASE/chat.jsonl" "$ROOMS/general.jsonl"
+if [ "${1:-}" != _watchdog-classify ]; then
+  mkdir -p "$ROOMS" "$REG" "$CUR"
+  # migrate pre-rooms layout: the old single chat.jsonl becomes #general
+  if [ -s "$BASE/chat.jsonl" ] && [ ! -e "$ROOMS/general.jsonl" ]; then
+    mv "$BASE/chat.jsonl" "$ROOMS/general.jsonl"
+  fi
+  touch "$ROOMS/general.jsonl"
 fi
-touch "$ROOMS/general.jsonl"
 
 die() { echo "agent-chat: $*" >&2; exit 1; }
 now() { date +"%Y-%m-%dT%H:%M:%S%z"; }
@@ -1731,11 +1733,13 @@ cmd_whereami() { # [--porcelain] — what THIS session resolves to (also used by
 # message) unless "crossSessionInbound": "accept" applies to it — so the inbox
 # is only used where it is known to deliver, and typing stays the fallback.
 
-cc_inbox() { # name -> the agent's live inbox socket; rc 1 if it has none we can use
-  local rec pid sock
+cc_inbox() { # name [expected session id] -> the agent's live inbox socket
+  local rec pid sock sid
   # the process that holds the registered session right now (pid + start time
   # proven), whether it runs in a pane or in the background — never a terminal guess
-  rec=$(cc_holder "$(reg_get "$1" session_id)") || return 1
+  sid=$(reg_get "$1" session_id)
+  [ -n "$sid" ] && [ "$sid" = "${2:-$sid}" ] || return 1
+  rec=$(cc_holder "$sid") || return 1
   pid=$(cc_field "$rec" 1); sock=$(cc_field "$rec" 7)
   # the socket is named after its session's pid (a restart gets a new one)
   [ -n "$sock" ] && [ "$(basename "$sock")" = "$pid.sock" ] && [ -S "$sock" ] || return 1
@@ -1759,11 +1763,11 @@ cc_inbound_accepts() { # name — will its session deliver an outside message wi
   return 1
 }
 
-# cc_push <name> — hand <name> everything it hasn't read through its inbox socket.
+# cc_push <name> [expected session id] — hand <name> unread mail through its inbox socket.
 # rc 0 delivered · 1 nothing unread · 2 no usable inbox / refused (cursors untouched)
 cc_push() {
-  local name="$1" sock text pend lock="$CUR/.push-$1.lock" i=0
-  cc_inbound_accepts "$name" && sock=$(cc_inbox "$name") || return 2
+  local name="$1" expected="${2:-}" sock text pend lock="$CUR/.push-$1.lock" i=0
+  cc_inbound_accepts "$name" && sock=$(cc_inbox "$name" "$expected") || return 2
   while ! mkdir "$lock" 2>/dev/null; do
     i=$((i + 1)); [ "$i" -gt 50 ] && { rmdir "$lock" 2>/dev/null; i=0; }
     sleep 0.1
@@ -1773,11 +1777,23 @@ cc_push() {
   if [ -z "$text" ]; then
     commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 1
   fi
-  if $JQ -cn --arg t "$(mail_payload "$name" "$text")" '{type:"user", message:{role:"user", content:$t}}' \
+  if { [ -z "$expected" ] || [ "$(cc_inbox "$name" "$expected")" = "$sock" ]; } \
+     && $JQ -cn --arg t "$(mail_payload "$name" "$text")" '{type:"user", message:{role:"user", content:$t}}' \
      | nc -U -w 2 "$sock" >/dev/null 2>&1; then
     commit_delivery "$pend"; rmdir "$lock" 2>/dev/null; return 0
   fi
   rm -f "$pend"; rmdir "$lock" 2>/dev/null; return 2
+}
+
+cmd_watchdog_push() { # Pinned Claude session, inbox only. No terminal fallback.
+  local name="$1" sid="$2" rec state
+  [ -n "$sid" ] && [ "$(reg_get "$name" session_id)" = "$sid" ] || return 2
+  rec=$(cc_holder "$sid") || return 2
+  state=$(cc_state "$rec")
+  if [ "${state%%$'\t'*}" != idle ]; then
+    cc_is_bg "$rec" && cc_bg_shell_idle "$name" "$rec" >/dev/null || return 2
+  fi
+  cc_push "$name" "$sid"
 }
 
 # ---------- nudge (wake an idle agent by typing into its prompt) ----------
@@ -2259,7 +2275,12 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
   if [ "$place" != bg ]; then
     task=$(printf '%s' "$task" | tr '\r\n' '  ')
   fi
-  [ -n "$task" ] && instructions=" Your task: $task"
+  if [ "$role" = worker ]; then
+    local parent
+    parent=$($JQ -r '.spawned_by.name // empty' <<< "$record")
+    instructions=" When you finish or get blocked, report to your parent with a plain agent-chat send --to ${parent:-<parent>} \"<report>\". Never add --quiet to that report."
+  fi
+  [ -n "$task" ] && instructions="$instructions Your task: $task"
 
   if [ "$place" = bg ] && [ "$cli" = codex ]; then
     # Codex: a thread in the app-server daemon — no window; mail reaches it through `codex queue`
@@ -2789,6 +2810,21 @@ respawn_bg() {
 
 WATCH_DIR="$BASE/watch"
 
+watch_failure() { # diagnostic text [structured] -> "kind<TAB>matched line"
+  local s="$1" stream='stream disconnected before completion|exceeded retry limit|unexpected status [45][0-9][0-9]'
+  local limit="You.ve hit your usage limit|Goal hit usage limits" m
+  if [ "${2:-}" = structured ]; then
+    limit="$limit|usage[_ ]limit[_ ]reached|rate[_ ]limit[_ ]error|rate limit exceeded"
+  else
+    stream="^[[:space:]]?[■⚠✗].*($stream)"
+  fi
+  m=$(printf '%s\n' "$s" | grep -iE "$limit" | tail -n1)
+  [ -n "$m" ] && { printf 'limit\t%s\n' "$m"; return 0; }
+  m=$(printf '%s\n' "$s" | grep -iE "$stream" | tail -n1)
+  [ -n "$m" ] && printf 'error\t%s\n' "$m"
+  return 0
+}
+
 # watch_classify <screen-tail> -> "kind<TAB>matched line" ("" when clean).
 # A working screen ('esc to interrupt') is never classified.
 watch_classify() {
@@ -2796,10 +2832,8 @@ watch_classify() {
   screen_working "$s" && return 0
   m=$(printf '%s' "$s" | grep -E "^[[:space:]]?ⓘ +This content can[^ ]{1,3}t be shown" | tail -n1)
   if [ -n "$m" ] && printf '%s' "$s" | grep -q "Apply for Daybreak"; then printf 'filter\t%s\n' "$m"; return 0; fi
-  m=$(printf '%s' "$s" | grep -iE "You.ve hit your usage limit|Goal hit usage limits" | tail -n1)
-  [ -n "$m" ] && { printf 'limit\t%s\n' "$m"; return 0; }
-  m=$(printf '%s' "$s" | grep -E "^[[:space:]]?[■⚠✗].*(stream disconnected before completion|exceeded retry limit|unexpected status [45][0-9][0-9])" | tail -n1)
-  [ -n "$m" ] && { printf 'error\t%s\n' "$m"; return 0; }
+  m=$(watch_failure "$s")
+  [ -n "$m" ] && { printf '%s\n' "$m"; return 0; }
   m=$(printf '%s' "$s" | grep -E "^› .*\[Pasted Content [0-9]+ chars\]" | tail -n1)
   [ -n "$m" ] && { printf 'paste\t%s\n' "$m"; return 0; }
   return 0
@@ -3121,6 +3155,8 @@ case "$cmd" in
   spawn)      cmd_spawn "$@";;
   respawn)    cmd_respawn "$@";;
   watch)      cmd_watch "$@";;
+  _watchdog-classify) watch_failure "$(cat)" structured;;
+  _watchdog-push) cmd_watchdog_push "$@";;
   setup-codex) cmd_setup_codex "$@";;
   whereami)   cmd_whereami "$@";;
   _session-proof) session_proof "$@";;

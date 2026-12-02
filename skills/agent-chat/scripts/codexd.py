@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -26,8 +27,19 @@ import sys
 import time
 
 
+def codex_bin():
+    # The keepalive LaunchAgent gets the system PATH, without shell startup files.
+    found = shutil.which("codex")
+    if found:
+        return found
+    for path in (Path.home() / ".local/bin/codex", Path.home() / "bin/codex", Path("/opt/homebrew/bin/codex")):
+        if os.access(path, os.X_OK):
+            return str(path)
+    return "codex"
+
+
 def sock_path():
-    out = subprocess.run(["codex", "app-server", "daemon", "version"], capture_output=True, text=True,
+    out = subprocess.run([codex_bin(), "app-server", "daemon", "version"], capture_output=True, text=True,
                          timeout=20).stdout
     info = json.loads(out or "{}")
     if info.get("status") != "running":
@@ -191,9 +203,20 @@ def cmd_start(args):
             sys.exit(f"codexd: kickoff turn/start failed for thread {tid}: {e}\n  recover: codex resume {tid}")
 
 
+def read_thread(tid):
+    rpc = RPC()
+    try:
+        return rpc.call("thread/read", {"threadId": tid, "includeTurns": False})["thread"]
+    finally:
+        rpc.s.close()
+
+
+def archived(thread):
+    return bool(thread.get("archived") or "archived_sessions" in Path(thread.get("path") or "").parts)
+
+
 def thread_status(tid):
-    t = RPC().call("thread/read", {"threadId": tid, "includeTurns": False})["thread"]
-    return t.get("status") or {}
+    return read_thread(tid).get("status") or {}
 
 
 def cmd_state(args):
@@ -226,6 +249,15 @@ def cmd_known(args):
 # 16,000 Unicode code points plus the header fit below 64 KiB in UTF-8.
 # Even Linux's per-argument limit is larger, regardless of ARG_MAX.
 MAIL_BATCH_CHARS = 16_000
+WAKE_HISTORY_S = 48 * 3600
+
+
+def cursor_position(cursor):
+    try:
+        parts = cursor.read_text().strip().split(":", 1)
+        return int(parts[0]), int(parts[1]) if len(parts) == 2 else 0
+    except (FileNotFoundError, ValueError):
+        return 0, 0
 
 
 def mail_records(base, name, rooms):
@@ -234,11 +266,7 @@ def mail_records(base, name, rooms):
         if not log.is_file():
             continue
         cursor = base / "cursors" / f"{name}@{room}"
-        try:
-            parts = cursor.read_text().strip().split(":", 1)
-            consumed, offset = int(parts[0]), int(parts[1]) if len(parts) == 2 else 0
-        except (FileNotFoundError, ValueError):
-            consumed, offset = 0, 0
+        consumed, offset = cursor_position(cursor)
         with log.open(encoding="utf-8") as incoming:
             for number, line in enumerate(incoming, 1):
                 if number <= consumed:
@@ -283,6 +311,43 @@ def commit_mail(moves):
         tmp.replace(cursor)
 
 
+def wake_history_path(base, name):
+    return base / "cursors" / f".codex-{name}.unwoken.json"
+
+
+def wake_history(path, tid):
+    try:
+        value = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return []
+    return value.get("batches", []) if isinstance(value, dict) and value.get("session_id") == tid else []
+
+
+def mail_waiting_for_wake(base, name, tid, room, line, after):
+    history = wake_history(wake_history_path(base, name), tid)
+    return any(batch["at"] > after and batch["ranges"].get(room) is not None
+               and batch["ranges"][room][0] < line <= batch["ranges"][room][1] for batch in history)
+
+
+def remember_queue(base, name, tid, moves, woke):
+    """Keep cursor ranges accepted by the queue without a successful resume."""
+    path = wake_history_path(base, name)
+    if woke and not path.exists():
+        return
+    now = time.time()
+    batches = [] if woke else [r for r in wake_history(path, tid) if now - r["at"] <= WAKE_HISTORY_S]
+    if not woke:
+        ranges = {}
+        for cursor, through in moves.items():
+            end, _, offset = through.partition(":")
+            room = cursor.name.split("@", 1)[1]
+            ranges[room] = [cursor_position(cursor)[0], int(end) + bool(offset)]
+        batches.append({"at": now, "ranges": ranges})
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"session_id": tid, "batches": batches}))
+    tmp.replace(path)
+
+
 def cmd_mail(args, push):
     base, name = Path(args[0]), args[1]
     with (base / "cursors" / f".codex-{name}.lock").open("a") as lock:
@@ -301,9 +366,18 @@ def cmd_mail(args, push):
                 if text and args[2] == "1":
                     break
             return
-        tid, wake = args[2:]
+        tid, wake, *options = args[2:]
         if reg["session_id"] != tid:
             sys.exit(2)
+        if options == ["idle-only"]:
+            # The watchdog must never resume a thread that was stopped or
+            # archived between the pass's parent check and the mailbox lock.
+            try:
+                thread = read_thread(tid)
+                if archived(thread) or (thread.get("status") or {}).get("type") != "idle":
+                    sys.exit(4)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError):
+                sys.exit(4)
         sent = False
         wake_failed = False
         batch = next(batches, None)
@@ -311,7 +385,7 @@ def cmd_mail(args, push):
             text, moves = batch
             batch = next(batches, None)
             if text:
-                cmd = ["codex", "queue", "--thread", tid, "--message", f"📨 agent-chat ({name}):\n{text}"]
+                cmd = [codex_bin(), "queue", "--thread", tid, "--message", f"📨 agent-chat ({name}):\n{text}"]
                 if wake == "1" and (batch is None or not batch[0]):
                     cmd.append("--resume")
                 try:
@@ -321,8 +395,9 @@ def cmd_mail(args, push):
                 if result.returncode:
                     sys.exit(2)
                 sent = True
-                wake_failed = wake_failed or (
-                    "--resume" in cmd and "message was queued, but could not resume" in result.stderr.lower())
+                resumed = "--resume" in cmd
+                wake_failed = resumed and "message was queued, but could not resume" in result.stderr.lower()
+                remember_queue(base, name, tid, moves, resumed and not wake_failed)
             commit_mail(moves)
         sys.exit(3 if wake_failed else 0 if sent else 1)
 
