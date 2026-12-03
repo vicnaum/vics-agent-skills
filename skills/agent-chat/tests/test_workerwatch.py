@@ -1,3 +1,4 @@
+import os
 """Worker watchdog fixtures. No app-server connections, inbox sockets or live agents."""
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -316,7 +317,8 @@ class WorkerWatchTest(unittest.TestCase):
         result = CompletedProcess([], 0, 'stopped', '')
         with patch.object(watch.subprocess, 'run', return_value=result) as run:
             self.assertEqual(watch.stop_claude_job('job-child'), (True, 'stopped'))
-        self.assertEqual(run.call_args.args[0], ['claude', 'stop', 'job-child'])
+        cmd = run.call_args.args[0]
+        self.assertEqual([os.path.basename(cmd[0]), *cmd[1:]], ['claude', 'stop', 'job-child'])
         self.assertNotIn('rm', run.call_args.args[0])
 
     def test_sess_release_client_uses_saved_token_and_loopback_origin(self):

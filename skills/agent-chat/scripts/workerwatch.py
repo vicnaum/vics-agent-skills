@@ -35,6 +35,17 @@ CHAT_SENDER = re.compile(r"^\[#[^\]\n]+\] \[[^\]\n]+\] ([a-z0-9_-]+)(?: → you)
 CLAUDE_PEER_PREFIX = "Another Claude session sent a message:"
 
 
+
+def claude_bin():
+    """The claude CLI. The keepalive LaunchAgent runs with a minimal PATH (/usr/bin:/bin:...), so look in
+    the usual install places too; CLAUDE_BIN overrides."""
+    import shutil
+    if os.environ.get("CLAUDE_BIN"):
+        return os.environ["CLAUDE_BIN"]
+    extra = [os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    found = shutil.which("claude", path=os.pathsep.join([os.environ.get("PATH", ""), *extra]))
+    return found or "claude"
+
 def hibernate_after_seconds():
     try:
         minutes = float(os.environ.get("HIBERNATE_AFTER_MIN", DEFAULT_HIBERNATE_AFTER_MIN))
@@ -110,7 +121,7 @@ def attached_viewer(job):
 
 def stop_claude_job(job):
     try:
-        result = subprocess.run(["claude", "stop", job], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([claude_bin(), "stop", job], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
     detail = (result.stderr or result.stdout).strip()

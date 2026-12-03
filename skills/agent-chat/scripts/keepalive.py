@@ -247,7 +247,9 @@ def cmd_install(args):
             "ProgramArguments": [py, os.path.realpath(__file__), "--workerwatch"],
             "StartInterval": 300,
             "RunAtLoad": True,
-            "EnvironmentVariables": {"AGENT_CHAT_HOME": BASE, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            "EnvironmentVariables": {"AGENT_CHAT_HOME": BASE, "PATH": ":".join([
+                os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+                "/usr/bin", "/bin", "/usr/sbin", "/sbin"])},   # claude, codex and jq live outside the system dirs
             "StandardErrorPath": os.path.join(BASE, "keepalive.err"),
         }, f)
     r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", PLIST], capture_output=True, text=True)
