@@ -2290,7 +2290,7 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
   if [ "$role" = worker ]; then
     local parent
     parent=$($JQ -r '.spawned_by.name // empty' <<< "$record")
-    instructions=" When you finish or get blocked, report to your parent with a plain agent-chat send --to ${parent:-<parent>} \"<report>\". Never add --quiet to that report."
+    instructions=" When you finish or get blocked, report to your parent with a plain agent-chat send --to ${parent:-<parent>} \"<report>\". Never add --quiet to that report. Keep all scratch files in one folder you name after yourself (e.g. under the project's tmp/ or /private/tmp/<your-name>/); delete it when your task is done, unless the parent asked to keep outputs — then say where they are in your report."
   fi
   [ -n "$task" ] && instructions="$instructions Your task: $task"
 

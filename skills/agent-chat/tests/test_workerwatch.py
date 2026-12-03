@@ -87,11 +87,21 @@ class WorkerWatchTest(unittest.TestCase):
             watch.run(self.base, self.claude, now=self.now + elapsed, dry=dry)
         return [call.args[1]['session_id'] for call in push.call_args_list]
 
-    def make_retireable_claude(self, idle_hours=3):
+    def make_retireable_claude(self, idle_minutes=71):
         path = self.claude / 'projects/-project-sub/child.jsonl'
         path.write_text('')
-        end = -idle_hours * 3600
-        self.turn(end - 30, end)
+        request = -idle_minutes * 60
+        end = request + 5
+        with path.open('a') as f:
+            f.write(json.dumps({'type': 'user', 'timestamp': self.stamp(request - 5),
+                                'message': {'content': 'Do the work'}}) + '\n')
+            f.write(json.dumps({'type': 'api-request', 'id': 'child-request',
+                                'timestamp': self.stamp(request)}) + '\n')
+            f.write(json.dumps({'type': 'assistant', 'requestRef': 'child-request',
+                                'timestamp': self.stamp(end), 'message': {
+                                    'model': 'claude-test', 'usage': {'input_tokens': 100},
+                                    'stop_reason': 'end_turn',
+                                    'content': [{'type': 'text', 'text': 'Done.'}]}}) + '\n')
         self.spawn.update(at=self.stamp(end - 300), placement='bg')
         self.worker.update(term_addr='job-child')
         self.records[-1].update(jobId='job-child')
@@ -247,39 +257,60 @@ class WorkerWatchTest(unittest.TestCase):
         self.assertIn('1 proposed notices from 1 spawn records', printed.getvalue())
         self.assertEqual(self.run_watch(), ['parent'])
 
-    def test_retire_policy_requires_every_safety_gate(self):
-        eligible = dict(status='idle', raw_status='idle', turn_ended=True, idle_seconds=7200,
+    def test_hibernate_policy_requires_every_safety_gate(self):
+        eligible = dict(status='idle', raw_status='idle', turn_ended=True, idle_seconds=7201,
                         retire_seconds=7200, background_work=False, unread=False, held=False,
-                        stuck_warm=False, pending_dialog=False, target_ready=True)
-        self.assertIsNone(watch.retire_blocker(**eligible))
+                        stuck_warm=False, pending_dialog=False, pending_outbox=False,
+                        attached_viewer=False, target_ready=True)
+        self.assertIsNone(watch.hibernate_blocker(**eligible))
         blocked = {
             'status': ('busy', 'status busy'),
             'raw_status': ('shell', 'raw status shell'),
             'turn_ended': (False, 'turn not ended'),
-            'idle_seconds': (7199, 'idle under threshold'),
+            'idle_seconds': (7200, 'idle under threshold'),
             'background_work': (True, 'background work'),
             'unread': (True, 'parent has unread message'),
             'held': (True, 'keepalive hold'),
             'stuck_warm': (True, 'sess stuck warm'),
             'pending_dialog': (True, 'pending dialog'),
+            'pending_outbox': (True, 'sess outbox pending'),
+            'attached_viewer': (True, 'attached viewer'),
             'target_ready': (False, 'no resumable retirement target'),
         }
         for field, (value, reason) in blocked.items():
             with self.subTest(field=field):
                 facts = dict(eligible, **{field: value})
-                self.assertEqual(watch.retire_blocker(**facts), reason)
+                self.assertEqual(watch.hibernate_blocker(**facts), reason)
 
     def test_reaper_pause_does_not_pause_watchdog_alerts(self):
         (self.base / 'workerreaper.off').touch()
         self.assertEqual(self.run_watch(), ['parent'])
         self.assertIn('went idle without reporting', self.notices()[0])
 
-    def test_idle_retire_hours_are_configurable_and_invalid_values_are_safe(self):
-        with patch.dict('os.environ', {'WORKER_IDLE_RETIRE_H': '3'}):
-            self.assertEqual(watch.worker_idle_retire_seconds(), 3 * 3600)
+    def test_hibernate_minutes_are_configurable_and_invalid_values_are_safe(self):
+        with patch.dict('os.environ', {'HIBERNATE_AFTER_MIN': '80'}):
+            self.assertEqual(watch.hibernate_after_seconds(), 80 * 60)
         for value in ('0', '-1', 'nope', 'nan', 'inf'):
-            with self.subTest(value=value), patch.dict('os.environ', {'WORKER_IDLE_RETIRE_H': value}):
-                self.assertEqual(watch.worker_idle_retire_seconds(), 2 * 3600)
+            with self.subTest(value=value), patch.dict('os.environ', {'HIBERNATE_AFTER_MIN': value}):
+                self.assertEqual(watch.hibernate_after_seconds(), 70 * 60)
+
+    def test_outbox_queued_handed_and_sending_items_block_hibernation(self):
+        path = self.claude / 'sess/outbox.json'
+        for state in ('queued', 'handed', 'sending'):
+            with self.subTest(state=state):
+                self.put(path, {'child': [{'state': state}]})
+                self.assertTrue(watch.outbox_pending(path, 'child'))
+        self.put(path, {'child': [{'state': 'delivered'}]})
+        self.assertFalse(watch.outbox_pending(path, 'child'))
+
+    def test_attach_viewer_matches_only_the_exact_background_job(self):
+        listing = ('101 /opt/claude attach job-child\n'
+                   '102 /opt/claude attach job-other\n'
+                   '103 /bin/zsh -c echo claude attach job-child\n')
+        result = CompletedProcess([], 0, listing, '')
+        with patch.object(watch.subprocess, 'run', return_value=result):
+            self.assertTrue(watch.attached_viewer('job-child'))
+            self.assertFalse(watch.attached_viewer('missing-job'))
 
     def test_claude_retirement_uses_resumable_stop_command(self):
         result = CompletedProcess([], 0, 'stopped', '')
@@ -322,9 +353,9 @@ class WorkerWatchTest(unittest.TestCase):
             self.assertEqual(self.run_watch(), [])
         stopped.assert_called_once_with('job-child')
         self.assertEqual(self.notices(), [
-            'watchdog: retired idle worker kid after 3h '
+            'watchdog: retired idle worker kid after 1h '
             '(resume from sess, or `claude attach job-child`)'])
-        self.assertIn('retired idle worker kid [child] after 3h',
+        self.assertIn('retired idle worker kid [child] after 1h',
                       (self.base / 'workerwatch.log').read_text())
         with patch.object(watch, 'stop_claude_job') as stopped_again:
             self.assertEqual(self.run_watch(300), [])
@@ -347,7 +378,9 @@ class WorkerWatchTest(unittest.TestCase):
             self.run_watch(600)
             stop.assert_not_called()
             stop.side_effect = lambda job: (self.records.pop() is not None, '')
-            self.run_watch(600 + 2 * 3600)
+            self.run_watch(600 + 70 * 60)
+            stop.assert_not_called()
+            self.run_watch(600 + 70 * 60 + 1)
             stop.assert_called_once_with('job-child')
 
     def test_dry_run_lists_retirements_without_stopping_or_notifying(self):
@@ -358,10 +391,10 @@ class WorkerWatchTest(unittest.TestCase):
             self.assertEqual(self.run_watch(dry=True), [])
         stop.assert_not_called()
         self.assertEqual(self.notices(), [])
-        self.assertIn('would retire idle worker kid after 3h', printed.getvalue())
+        self.assertIn('would retire idle worker kid after 1h', printed.getvalue())
 
     def test_worker_older_than_alert_retention_is_still_retired(self):
-        self.make_retireable_claude(idle_hours=49)
+        self.make_retireable_claude(idle_minutes=49 * 60)
 
         def stop(job):
             self.records.pop()
@@ -395,6 +428,87 @@ class WorkerWatchTest(unittest.TestCase):
         self.make_retireable_claude()
         (self.base / 'workerreaper.off').touch()
         self.assert_retirement_blocked()
+
+    def test_worker_can_retire_while_registered_parent_is_stopped(self):
+        self.make_retireable_claude()
+        self.records.pop(0)
+
+        def stop(job):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
+            self.run_watch()
+        stopped.assert_called_once_with('job-child')
+        self.assertIn('retired idle worker kid', self.notices()[0])
+
+    def test_stopped_parent_unread_worker_report_still_blocks_retirement(self):
+        self.make_retireable_claude()
+        self.records.pop(0)
+        self.mail(-100)
+        self.assert_retirement_blocked()
+
+    def test_cold_non_worker_background_session_is_hibernated_without_parent_notice(self):
+        self.make_retireable_claude()
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+
+        def stop(job):
+            self.assertEqual(job, 'job-child')
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
+            self.assertEqual(self.run_watch(), [])
+        stopped.assert_called_once_with('job-child')
+        self.assertEqual(self.notices(), [])
+        self.assertIn('hibernated cold background session kid [child] after 71m',
+                      (self.base / 'workerwatch.log').read_text())
+
+    def test_cold_background_session_with_outbox_or_viewer_stays_running(self):
+        self.make_retireable_claude()
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        for blocker in ('outbox', 'viewer'):
+            with self.subTest(blocker=blocker):
+                if blocker == 'outbox':
+                    self.put(self.claude / 'sess/outbox.json', {'child': [{'state': 'queued'}]})
+                    viewer = False
+                else:
+                    self.put(self.claude / 'sess/outbox.json', {})
+                    viewer = True
+                with patch.object(watch, 'attached_viewer', return_value=viewer), \
+                     patch.object(watch, 'stop_claude_job') as stop:
+                    self.run_watch()
+                stop.assert_not_called()
+
+    def test_warm_background_session_stays_running_until_request_is_over_70_minutes_old(self):
+        self.make_retireable_claude(idle_minutes=69)
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        with patch.object(watch, 'stop_claude_job') as stop:
+            self.run_watch()
+        stop.assert_not_called()
+
+    def test_hibernation_pass_is_not_disabled_when_spawn_directory_is_absent(self):
+        self.make_retireable_claude()
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        original_is_dir = Path.is_dir
+
+        def no_spawn_directory(path):
+            if path == self.base / 'spawns':
+                return False
+            return original_is_dir(path)
+
+        def stop_job(job):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(Path, 'is_dir', no_spawn_directory), \
+             patch.object(watch, 'stop_claude_job', side_effect=stop_job) as stop:
+            self.run_watch()
+        stop.assert_called_once_with('job-child')
 
     def test_auto_folder_boundary_and_explicit_session(self):
         self.records[-1]['cwd'] = self.spawn['dir'] = '/project-other/child'

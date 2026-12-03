@@ -84,7 +84,7 @@ agent-chat handles these through Claude Code's own records rather than a pane: `
 
 When a worker finishes or gets blocked, report directly to the parent with
 `agent-chat send --to <parent> "<result or blocker>"`. Never add `--quiet` to a
-worker report. The `--worker` kickoff includes this instruction.
+worker report. Keep all scratch files in one folder you name after yourself (e.g. under the project's tmp/ or /private/tmp/<your-name>/); delete it when your task is done, unless the parent asked to keep outputs — then say where they are in your report. The `--worker` kickoff includes these instructions.
 
 ## Terminal backends
 
@@ -203,6 +203,16 @@ an idle parent. Signatures in
 for more than 48 hours are ignored. To pause only this pass, create
 `~/.claude/agent-chat/workerwatch.off`. Its log is
 `~/.claude/agent-chat/workerwatch.log`.
+
+The same watchdog pass hibernates any cold Claude background session with
+`claude stop <job>` once its last API request is older than 70 minutes and the
+session has no active turn, task, shell, dialog, sess outbox item, keepalive
+hold, stuck-warm state, or attached viewer. Worker sessions additionally keep
+their unread-parent-report gate and quiet retirement note. Codex workers use
+the same 70-minute idle threshold and their resumable release/unsubscribe path.
+Set `HIBERNATE_AFTER_MIN` to change the threshold. The existing
+`~/.claude/agent-chat/workerreaper.off` switch pauses both worker retirement and
+background-session hibernation.
 
 ## Remote control (screen + type + key)
 

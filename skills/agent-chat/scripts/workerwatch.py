@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ CHAT = Path(__file__).resolve().with_name("agent-chat")
 SESS_SCRIPTS = CHAT.parents[2] / "sess" / "scripts"
 MAX_IDLE = 48 * 3600
 WAIT_LIMIT = 10 * 60
-DEFAULT_WORKER_IDLE_RETIRE_H = 2
+DEFAULT_HIBERNATE_AFTER_MIN = 70
 TAIL_BYTES = 2_000_000
 AGENT = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROOM = re.compile(r"-?[A-Za-z0-9][A-Za-z0-9_-]{0,128}")
@@ -34,25 +35,26 @@ CHAT_SENDER = re.compile(r"^\[#[^\]\n]+\] \[[^\]\n]+\] ([a-z0-9_-]+)(?: → you)
 CLAUDE_PEER_PREFIX = "Another Claude session sent a message:"
 
 
-def worker_idle_retire_seconds():
+def hibernate_after_seconds():
     try:
-        hours = float(os.environ.get("WORKER_IDLE_RETIRE_H", DEFAULT_WORKER_IDLE_RETIRE_H))
+        minutes = float(os.environ.get("HIBERNATE_AFTER_MIN", DEFAULT_HIBERNATE_AFTER_MIN))
     except ValueError:
-        hours = DEFAULT_WORKER_IDLE_RETIRE_H
-    if not math.isfinite(hours) or hours <= 0:
-        hours = DEFAULT_WORKER_IDLE_RETIRE_H
-    return hours * 3600
+        minutes = DEFAULT_HIBERNATE_AFTER_MIN
+    if not math.isfinite(minutes) or minutes <= 0:
+        minutes = DEFAULT_HIBERNATE_AFTER_MIN
+    return minutes * 60
 
 
-def retire_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_seconds,
-                   background_work, unread, held, stuck_warm, pending_dialog, target_ready):
+def hibernate_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_seconds,
+                      background_work, unread, held, stuck_warm, pending_dialog,
+                      pending_outbox, attached_viewer, target_ready):
     if status != "idle":
         return f"status {status}"
     if raw_status != "idle":
         return f"raw status {raw_status}"
     if not turn_ended:
         return "turn not ended"
-    if idle_seconds < retire_seconds:
+    if idle_seconds <= retire_seconds:
         return "idle under threshold"
     if background_work:
         return "background work"
@@ -64,9 +66,46 @@ def retire_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_secon
         return "sess stuck warm"
     if pending_dialog:
         return "pending dialog"
+    if pending_outbox:
+        return "sess outbox pending"
+    if attached_viewer:
+        return "attached viewer"
     if not target_ready:
         return "no resumable retirement target"
     return None
+
+
+def outbox_pending(path, sid):
+    items = object_at(path).get(sid) or []
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("state") in {"queued", "handed", "sending"} for item in items)
+
+
+def attached_viewer(job):
+    if not isinstance(job, str) or not SESSION.fullmatch(job):
+        return True
+    try:
+        result = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if result.returncode:
+        return True
+    for line in result.stdout.splitlines():
+        _, _, command = line.strip().partition(" ")
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        offset = 1
+        program = Path(argv[0]).name
+        if program in {"node", "nodejs", "bun"} and len(argv) > 1:
+            program, offset = Path(argv[1]).name, 2
+        is_claude = program in {"claude", "claude.js"} or "/claude/versions/" in argv[offset - 1]
+        if is_claude and argv[offset:offset + 2] == ["attach", job]:
+            return True
+    return False
 
 
 def stop_claude_job(job):
@@ -484,12 +523,16 @@ class Watchdog:
         self.base, self.now, self.dry = base, now, dry
         self.dry_notices = 0
         self.dry_retirements = 0
-        self.retire_seconds = worker_idle_retire_seconds()
+        self.retire_seconds = hibernate_after_seconds()
         self.reaper_paused = (base / "workerreaper.off").exists()
         self.state_path = base / "workerwatch-sent.json"
-        self.lifecycle_path = Path(os.environ.get("SESS_DIR") or claude_home / "sess") / "state.json"
+        self.sess_dir = Path(os.environ.get("SESS_DIR") or claude_home / "sess")
+        self.lifecycle_path = self.sess_dir / "state.json"
         self.state = object_at(self.state_path)
         self.sessions = Sessions(claude_home)
+        self.spawn_ids = set()
+        self.nonworker_spawn_ids = set()
+        self.worker_ids = set()
         self.mailboxes = {}
         self.parents = {}
         self.agents = defaultdict(list)
@@ -598,31 +641,49 @@ class Watchdog:
                     self.log(f"delivery to {name} returned {rc}; alert stored in #{room}")
         self.save()
 
-    def retirement_facts(self, reg, parent, parent_live, born, tracked):
+    def hibernation_facts(self, reg, *, unread=False, restart_since=0):
         live = self.sessions.get(reg, refresh=True)
-        turn, _ = read_turns(live.path, reg.get("cli"))
-        activity = max(born, turn.end, live.since, tracked.get("restart_since", 0))
-        idle_seconds = max(0, self.now - activity) if activity else 0
+        turn_ended = False
+        background = True
+        if reg.get("cli") == "codex":
+            activity = max(live.since, restart_since)
+            idle_seconds = max(0, self.now - activity) if activity else 0
+            turn_ended = live.status == "idle"
+            background = self.sessions.background_work(reg, live) if live.status == "idle" else True
+        else:
+            try:
+                facts = keepalive.scan_transcript(live.path, live.proc_start)
+                request = max(facts.get("req_sent") or 0, restart_since)
+                idle_seconds = max(0, self.now - request) if request else 0
+                turn_ended = bool(live.path and keepalive.turn_ended(live.path))
+                background = bool(facts.get("in_flight") or facts.get("pending_tasks"))
+            except (OSError, ValueError, KeyError, TypeError):
+                idle_seconds = 0
+        holds = object_at(self.base / "keepalive-holds.json")
+        held = isinstance(holds.get(reg["session_id"]), (int, float)) and holds[reg["session_id"]] > self.now
+        stuck = object_at(self.lifecycle_path).get("stuck_warm") or {}
+        stuck_warm = isinstance(stuck, dict) and bool(stuck.get(reg["session_id"]))
+        target_ready = (reg.get("cli") == "codex" or
+                        (reg.get("term_backend") == "bg" and live.kind == "bg" and live.job_id
+                         and SESSION.fullmatch(live.job_id) and live.job_id == reg.get("term_addr")))
+        blocker = hibernate_blocker(
+            status=live.status, raw_status=live.raw_status or live.status, turn_ended=turn_ended,
+            idle_seconds=idle_seconds, retire_seconds=self.retire_seconds, background_work=background,
+            unread=unread, held=held, stuck_warm=stuck_warm,
+            pending_dialog=live.status == "waiting" or bool(live.detail and "waiting" in live.detail.lower()),
+            pending_outbox=outbox_pending(self.sess_dir / "outbox.json", reg["session_id"]),
+            attached_viewer=(reg.get("cli") != "codex" and bool(live.job_id)
+                             and attached_viewer(live.job_id)),
+            target_ready=target_ready)
+        return blocker, live, idle_seconds
+
+    def retirement_facts(self, reg, parent, parent_live, born, tracked):
         cursors, reports = read_mailbox(self.base, parent)
         report = reports.get(reg["name"])
         if report and int(report.stamp) < int(born):
             report = None
         unread = bool(report and (report.line > cursors[report.room] or self.unread(parent, parent_live, report)))
-        holds = object_at(self.base / "keepalive-holds.json")
-        held = isinstance(holds.get(reg["session_id"]), (int, float)) and holds[reg["session_id"]] > self.now
-        stuck = object_at(self.lifecycle_path).get("stuck_warm") or {}
-        stuck_warm = isinstance(stuck, dict) and bool(stuck.get(reg["session_id"]))
-        background = self.sessions.background_work(reg, live) if live.status == "idle" else False
-        target_ready = (reg.get("cli") == "codex" or
-                        (reg.get("term_backend") == "bg" and live.kind == "bg" and live.job_id
-                         and SESSION.fullmatch(live.job_id) and live.job_id == reg.get("term_addr")))
-        blocker = retire_blocker(
-            status=live.status, raw_status=live.raw_status or live.status, turn_ended=bool(turn.end),
-            idle_seconds=idle_seconds, retire_seconds=self.retire_seconds, background_work=background,
-            unread=unread, held=held, stuck_warm=stuck_warm,
-            pending_dialog=live.status == "waiting" or bool(live.detail and "waiting" in live.detail.lower()),
-            target_ready=target_ready)
-        return blocker, live, idle_seconds
+        return self.hibernation_facts(reg, unread=unread, restart_since=tracked.get("restart_since", 0))
 
     def store_retirement(self, parent, reg, live, hours):
         room = parent.get("home_room")
@@ -661,8 +722,6 @@ class Watchdog:
         if registration(self.base, parent["name"]) != parent or inactive(self.entries, parent):
             return False
         parent_live = self.sessions.get(parent, refresh=True)
-        if parent_live.status not in LIVE:
-            return False
         blocker, live, idle_seconds = self.retirement_facts(reg, parent, parent_live, born, tracked)
         if blocker:
             return False
@@ -708,12 +767,13 @@ class Watchdog:
         if inactive(self.entries, reg):
             return
         parent_live = self.parent_status(parent)
-        if parent_live.status not in LIVE:
-            return
         live = self.sessions.get(reg)
-        if not worker_role(spawn, live.cwd or spawn.get("dir") or "", parent_live.cwd or parent.get("cwd"),
-                           sess_entry(self.entries, reg)):
+        is_worker = worker_role(spawn, live.cwd or spawn.get("dir") or "", parent_live.cwd or parent.get("cwd"),
+                                sess_entry(self.entries, reg))
+        if not is_worker:
+            self.nonworker_spawn_ids.add(sid)
             return
+        self.worker_ids.add(sid)
         tracked = self.state.setdefault(sid, {})
         previous = tracked.get("status")
         if live.status == "unknown" and previous in LIVE and reg.get("cli") == "claude":
@@ -748,6 +808,8 @@ class Watchdog:
             tracked.update(status=live.status, state_since=self.now)
         start = turn.start or tracked.get("busy_since", 0)
         if self.retire(reg, parent, parent_live, born, tracked):
+            return
+        if parent_live.status not in LIVE:
             return
         if live.status in {"idle", "dead", "stopped"}:
             activity = max(born, turn.start, turn.end, turn.error_at, live.since, tracked.get("busy_since", 0))
@@ -790,18 +852,64 @@ class Watchdog:
         if notices:
             self.notify(parent, notices, seen)
 
+    def hibernate_background_sessions(self):
+        if self.reaper_paused and not self.dry:
+            return
+        for sid, holders in sorted(self.sessions.holders.items()):
+            if len(holders) != 1 or sid in self.worker_ids:
+                continue
+            if sid in self.spawn_ids and sid not in self.nonworker_spawn_ids:
+                continue
+            record = holders[0]
+            job = record.get("jobId") or ""
+            if record.get("kind") != "bg" or not SESSION.fullmatch(job):
+                continue
+            matches = self.agents.get(sid, [])
+            if len(matches) == 1:
+                reg = dict(matches[0])
+            else:
+                reg = {"name": sid[:8], "session_id": sid, "cli": "claude",
+                       "cwd": record.get("cwd") or ""}
+            reg.update(term_backend="bg", term_addr=job)
+            blocker, live, idle_seconds = self.hibernation_facts(reg)
+            if blocker:
+                continue
+            minutes = max(1, int(idle_seconds // 60))
+            label = reg.get("name") or sid[:8]
+            if self.dry:
+                self.log(f"would hibernate cold background session {label} [{sid[:8]}] after {minutes}m")
+                self.dry_retirements += 1
+                continue
+            blocker, live, idle_seconds = self.hibernation_facts(reg)
+            if blocker:
+                continue
+            minutes = max(1, int(idle_seconds // 60))
+            retired, detail = stop_claude_job(live.job_id)
+            if retired and self.sessions.get(reg, refresh=True).status != "stopped":
+                retired, detail = False, "claude stop returned but the job is still running"
+            if not retired:
+                self.log(f"could not hibernate background session {label} [{sid[:8]}]: {detail}")
+                continue
+            self.log(f"hibernated cold background session {label} [{sid[:8]}] after {minutes}m")
+
     def run(self):
         try:
             folder = self.base / "spawns"
             paths = {path.stem: path for path in folder.glob("*.json")}
             for path in folder.glob("by-session/*.json"):
                 paths.setdefault(path.stem, path)
+            self.spawn_ids = set(paths)
+            for path in paths.values():
+                spawn = object_at(path)
+                if spawn.get("role") == "session" and spawn.get("explicit") is True:
+                    self.nonworker_spawn_ids.add(path.stem)
             self.state = {sid: value for sid, value in self.state.items() if sid in paths and isinstance(value, dict)}
             for path in paths.values():
                 try:
                     self.check(path)
                 except Exception as error:
                     self.log(f"could not process {path.stem}: {type(error).__name__}: {error}")
+            self.hibernate_background_sessions()
             self.save()
             if self.dry:
                 self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records; "
@@ -816,10 +924,6 @@ def run(base=None, claude_home=None, *, now=None, dry=False):
     if (base / "workerwatch.off").exists():
         if dry:
             print("workerwatch dry run: paused")
-        return
-    if not (base / "spawns").is_dir():
-        if dry:
-            print("workerwatch dry run: no spawn records")
         return
     now = time.time() if now is None else now
     if dry:

@@ -70,6 +70,17 @@ class SpawnCase(unittest.TestCase):
         return os.path.realpath(self.work)
 
 
+class WorkerKickoffContract(unittest.TestCase):
+    def test_worker_kickoff_and_skill_require_owned_scratch_cleanup(self):
+        script = (ROOT / 'skills/agent-chat/scripts/agent-chat').read_text()
+        skill = (ROOT / 'skills/agent-chat/SKILL.md').read_text()
+        required = ('Keep all scratch files in one folder you name after yourself '
+                    "(e.g. under the project's tmp/ or /private/tmp/<your-name>/); delete it when your task "
+                    'is done, unless the parent asked to keep outputs — then say where they are in your report.')
+        self.assertIn(required, script)
+        self.assertIn(required, skill)
+
+
 class TrustClaude(SpawnCase):
     def cfg(self):
         return self.home / '.claude.json'
