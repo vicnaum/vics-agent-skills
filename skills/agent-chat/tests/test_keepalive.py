@@ -47,7 +47,10 @@ class Decide(unittest.TestCase):
         self.assertEqual(d(stripped=True)[0], "skip")
         self.assertEqual(d(ctx=20_000)[0], "skip")
         self.assertEqual(d(fresh=False)[0], "skip")                      # restart / in-place strip
-        self.assertEqual(d(fresh=False, hold=time.time() + 3600)[0], "skip")
+        # a session Victor holds warm keeps being pinged after a plain restart (API-side cache, same prefix)...
+        self.assertEqual(d(fresh=False, hold=time.time() + 3600)[0], "ping")
+        # ...but never after an in-place strip, which changes the prefix
+        self.assertEqual(d(fresh=False, stripped=True, hold=time.time() + 3600)[0], "skip")
 
     def test_round2_guards(self):
         self.assertEqual(d(exact=False)[0], "skip")          # send time not proven by an api-request record

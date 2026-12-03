@@ -137,7 +137,9 @@ def decide(*, status, age_min, ctx, stripped, pending, idle_h, reply=None, check
         return "skip", "no API request on record"
     if stripped:
         return "skip", "last request rewritten by session-stripper (cache prefix gone)"
-    if not fresh:
+    if not fresh and not (hold and hold > now):
+        # A held session keeps being pinged after a plain restart: the prompt cache lives on the API side and
+        # the transcript prefix is unchanged (a strip is excluded above), so the ping still hits it.
         return "skip", "no request since this process started (restart / in-place strip: cache state unknown)"
     if not exact:
         return "skip", "no api-request record for the last request: its send time can't be bounded safely"
