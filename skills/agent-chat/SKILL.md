@@ -84,7 +84,7 @@ agent-chat handles these through Claude Code's own records rather than a pane: `
 
 When a worker finishes or gets blocked, report directly to the parent with
 `agent-chat send --to <parent> "<result or blocker>"`. Never add `--quiet` to a
-worker report. Keep all scratch files in one folder you name after yourself (e.g. under the project's tmp/ or /private/tmp/<your-name>/); delete it when your task is done, unless the parent asked to keep outputs — then say where they are in your report. The `--worker` kickoff includes these instructions.
+worker report. Keep all scratch files in one folder you name after yourself (e.g. under the project's tmp/ or /private/tmp/<your-name>/); delete it when your task is done, unless the parent asked to keep outputs — then say where they are in your report. Name throwaway test sessions `scratch-<your-name>-<what>` (sess archives stopped `scratch-` sessions automatically) and stop them when done. The `--worker` kickoff includes these instructions.
 
 ## Terminal backends
 
