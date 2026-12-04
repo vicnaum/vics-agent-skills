@@ -110,6 +110,19 @@ if [ "${1:-}" != _watchdog-classify ]; then
   touch "$ROOMS/general.jsonl"
 fi
 
+
+# ps_bounded <ps args...>: run ps, but give up after ~4 s WITHOUT waiting for it. A `ps -ax` can freeze in an
+# uninterruptible kernel wait (a stuck process makes every full listing hang; signals can't stop it), and one
+# frozen listing must never hang agent-chat. Prints whatever ps printed if it finished in time.
+ps_bounded() {
+  local out pid i
+  out=$(mktemp "${TMPDIR:-/tmp}/agent-chat-ps.XXXXXX") || return 1
+  ( LC_ALL=C ps "$@" > "$out" 2>/dev/null ) >/dev/null 2>&1 < /dev/null & pid=$!
+  for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then disown "$pid" 2>/dev/null; rm -f "$out"; return 1; fi
+  cat "$out"; rm -f "$out"
+}
+
 die() { echo "agent-chat: $*" >&2; exit 1; }
 # print one subcommand's block of the header help (`agent-chat spawn --help`)
 sub_help() {
@@ -601,7 +614,7 @@ _term_list_raw() { # rc 1 when iTerm runs but its sessions couldn't be listed
   # (check it's running first: `tell application "iTerm2"` would LAUNCH iTerm on
   #  a tmux-only box. Not pgrep — on macOS it hides its own ancestors, and
   #  iTerm is the ancestor of every shell it hosts.)
-  if command -v osascript >/dev/null 2>&1 && ps -axo comm= 2>/dev/null | grep -q '/iTerm2$'; then
+  if command -v osascript >/dev/null 2>&1 && ps_bounded -axo comm= | grep -q '/iTerm2$'; then
     osascript <<'APPLESCRIPT' 2>/dev/null
 set us to (ASCII character 31)
 set out to ""
@@ -675,7 +688,7 @@ codex_cands() {
 _codex_cands_raw() {
   local list procs b a t title tt d1 d2 d3 d4 d5 cmd
   list=$(term_list); [ -n "$list" ] || return 0
-  procs=$(LC_ALL=C ps -axo tty=,lstart=,command= 2>/dev/null | grep -i codex)
+  procs=$(ps_bounded -axo tty=,lstart=,command= | grep -i codex)
   [ -n "$procs" ] || return 0
   while IFS="$US" read -r b a t title; do
     [ -n "$t" ] || continue
