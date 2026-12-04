@@ -92,16 +92,34 @@ def outbox_pending(path, sid):
         isinstance(item, dict) and item.get("state") in {"queued", "handed", "sending"} for item in items)
 
 
+def run_bounded(cmd, timeout=10, env=None):
+    """Run a short command; give up after `timeout` WITHOUT waiting for the child to exit.
+    subprocess.run(timeout=...) kills and then waits, which never returns when the child is stuck in an
+    uninterruptible kernel wait (a frozen `ps` behind a hung network mount). The call runs in a daemon thread
+    that is simply abandoned on timeout. -> (returncode, stdout) or None."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            box["r"] = (r.returncode, r.stdout)
+        except (OSError, subprocess.SubprocessError):
+            box["r"] = None
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box.get("r")
+
+
 def attached_viewer(job):
     if not isinstance(job, str) or not SESSION.fullmatch(job):
         return True
-    try:
-        result = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    if result.returncode:
-        return True
-    for line in result.stdout.splitlines():
+    r = run_bounded(["ps", "-axo", "pid=,command="], timeout=10)
+    if not r or r[0]:
+        return True      # unknown (frozen ps, error): assume a viewer is attached, so never hibernate on a guess
+    for line in r[1].splitlines():
         _, _, command = line.strip().partition(" ")
         try:
             argv = shlex.split(command)

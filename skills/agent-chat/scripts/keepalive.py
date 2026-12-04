@@ -260,12 +260,34 @@ def cmd_install(args):
     print(f"installed: a keep-alive pass every 5 min ({py}; log {LOG}; pause: touch {KILL})")
 
 
+def run_bounded(cmd, timeout=10, env=None):
+    """Run a short command; give up after `timeout` WITHOUT waiting for the child to exit.
+    subprocess.run(timeout=...) kills and then waits, which never returns when the child is stuck in an
+    uninterruptible kernel wait (a frozen `ps` behind a hung network mount). The call runs in a daemon thread
+    that is simply abandoned on timeout. -> (returncode, stdout) or None."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            box["r"] = (r.returncode, r.stdout)
+        except (OSError, subprocess.SubprocessError):
+            box["r"] = None
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box.get("r")
+
+
 # ---------- facts about one session ----------
 
 def proc_start_epoch(pid):
     try:  # ps renders lstart in local time: ask for UTC so DST fall-back can't make it ambiguous
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+        r = run_bounded(["ps", "-o", "lstart=", "-p", str(pid)], timeout=10,
+                        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+        out = (r[1] if r else "").strip()
         if not out:
             return None
         return datetime.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y").replace(
