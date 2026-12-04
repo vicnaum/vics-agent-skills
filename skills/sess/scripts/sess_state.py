@@ -250,9 +250,16 @@ class StateStore:
                 rec["role"] = role
 
     def set_project_archived(self, cwd, archived):
+        self.set_project_flags(cwd, archived=bool(archived))
+
+    def set_project_flags(self, cwd, *, archived=None, starred=None):
         with self._edit() as data:
             self._ready(data)
-            data["projects"].setdefault(cwd, {})["archived"] = bool(archived)
+            project = data["projects"].setdefault(cwd, {})
+            if archived is not None:
+                project["archived"] = bool(archived)
+            if starred is not None:
+                project["starred"] = bool(starred)
 
     def rename(self, updates, by, *, project=False, expected=_ANY):
         with self._edit() as data:
