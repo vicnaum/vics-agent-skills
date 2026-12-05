@@ -116,7 +116,21 @@ def run_bounded(cmd, timeout=10, env=None):
 def attached_viewer(job):
     if not isinstance(job, str) or not SESSION.fullmatch(job):
         return True
+    # A frozen `ps -ax` (a process stuck in the kernel) never finishes, and every retry leaves one more
+    # unkillable ps behind. After one freeze, skip full listings for 30 min (marker file) instead of retrying
+    # for every worker in every pass.
+    marker = os.path.join(os.path.expanduser("~/.claude/agent-chat"), "ps-frozen")
+    try:
+        if time.time() - os.path.getmtime(marker) < 1800:
+            return True
+    except OSError:
+        pass
     r = run_bounded(["ps", "-axo", "pid=,command="], timeout=10)
+    if r is None:
+        try:
+            open(marker, "w").close()
+        except OSError:
+            pass
     if not r or r[0]:
         return True      # unknown (frozen ps, error): assume a viewer is attached, so never hibernate on a guess
     for line in r[1].splitlines():

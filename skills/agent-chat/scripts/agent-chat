@@ -115,11 +115,13 @@ fi
 # uninterruptible kernel wait (a stuck process makes every full listing hang; signals can't stop it), and one
 # frozen listing must never hang agent-chat. Prints whatever ps printed if it finished in time.
 ps_bounded() {
-  local out pid i
+  local out pid i marker="$HOME/.claude/agent-chat/ps-frozen"
+  # after one freeze, don't spawn another unkillable ps for 30 min (shared marker with workerwatch)
+  if [ -f "$marker" ] && [ $(( $(date +%s) - $(stat -f %m "$marker" 2>/dev/null || echo 0) )) -lt 1800 ]; then return 1; fi
   out=$(mktemp "${TMPDIR:-/tmp}/agent-chat-ps.XXXXXX") || return 1
   ( LC_ALL=C ps "$@" > "$out" 2>/dev/null ) >/dev/null 2>&1 < /dev/null & pid=$!
   for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-  if kill -0 "$pid" 2>/dev/null; then disown "$pid" 2>/dev/null; rm -f "$out"; return 1; fi
+  if kill -0 "$pid" 2>/dev/null; then disown "$pid" 2>/dev/null; rm -f "$out"; : > "$marker" 2>/dev/null; return 1; fi
   cat "$out"; rm -f "$out"
 }
 
