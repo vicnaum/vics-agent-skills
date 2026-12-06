@@ -884,7 +884,9 @@ class Watchdog:
         if live.status == "waiting" and self.now - tracked["wait_since"] > WAIT_LIMIT:
             reason = last_line(live.detail) if live.detail else "a dialog or approval"
             alert("waiting", tracked["wait_since"], f"{name} has been waiting over 10 min for {reason}")
-        if live.status in {"dead", "stopped"} and not reported:
+        # A cleanly stopped worker (e.g. hibernated by the reaper after a follow-up turn) that has reported at
+        # least once is not an alarm; a dead (crashed) one still is unless it reported in this turn.
+        if (live.status == "dead" and not reported) or (live.status == "stopped" and not report):
             alert("stopped", tracked["state_since"], f"{name} {live.status} before reporting; inspect: agent-chat status {name}")
         if live.status not in {"busy", "waiting"}:
             kind, line = classify(self.base, turn.error or live.detail)
