@@ -3,6 +3,7 @@ import json
 import os
 import re
 from collections import defaultdict, deque
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -161,41 +162,68 @@ def _signature(path):
 
 @lru_cache(maxsize=16384)
 def _read_fact(path, signature, sidecar, sidecar_signature):
-    parent = None
-    continuation = False
+    sid = path.stem
+
+    def valid(value):
+        return isinstance(value, str) and value != sid and SESSION_ID.fullmatch(value)
+
+    stripped = None
     if sidecar_signature:
         try:
             source = json.loads(sidecar.read_text()).get("source")
-            parent = Path(source).stem if source else None
-            continuation = bool(parent)
+            if source and valid(candidate := Path(source).stem):
+                stripped = candidate
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-    if not parent:
-        with path.open("rb") as f:
-            prefix = f.read(300_000)
-        for line in prefix.splitlines():
-            if b'"forkedFrom"' not in line and b'"derived-from"' not in line:
+
+    copied = derived = forked = first_own = None
+    offset = 0
+    with path.open("rb") as f:
+        for line in f:
+            if first_own is not None and (copied or offset >= 300_000):
+                break
+            offset += len(line)
+            if first_own is not None and b'"derived-from"' not in line and (forked or b'"forkedFrom"' not in line):
+                continue
+            if b'"sessionId"' not in line and b'"derived-from"' not in line:
                 continue
             try:
                 row = json.loads(line)
-                if row.get("sessionId") != path.stem:
-                    continue
-                link = row.get("forkedFrom") or {}
-                parent = link.get("sessionId")
-                continuation = link.get("operation") == "rewind"
-                if not parent and row.get("type") == "derived-from":
-                    sources = [entry.get("id") for entry in row.get("sessions", ())
-                               if entry.get("type") == "claude_code_session" and entry.get("via") == "fork"]
-                    if len(sources) == 1:
-                        parent = sources[0]
-            except (ValueError, AttributeError, TypeError):
+            except ValueError:
                 continue
-            if parent:
-                break
-    if not isinstance(parent, str) or not SESSION_ID.fullmatch(parent) or parent == path.stem:
-        parent, continuation = None, False
+            if not isinstance(row, dict):
+                continue
+            owner, kind = row.get("sessionId"), row.get("type")
+            # Claude can write its new title and settings before replaying the source's messages.
+            if (first_own is None and not row.get("isSidechain")
+                    and (kind in ("user", "assistant") or (row.get("uuid") and row.get("timestamp")))):
+                if owner == sid:
+                    first_own = row.get("timestamp") or ""
+                elif valid(owner):
+                    copied = owner
+            if owner == sid and not forked:
+                link = row.get("forkedFrom")
+                if isinstance(link, dict) and valid(link.get("sessionId")):
+                    forked = link
+            if kind == "derived-from" and owner in (None, sid) and isinstance(row.get("sessions"), list):
+                # Claude writes the ancestry oldest first. The last fork entry is the direct source.
+                derived = next((entry["id"] for entry in reversed(row["sessions"])
+                                if isinstance(entry, dict) and entry.get("type") == "claude_code_session"
+                                and entry.get("via") == "fork" and valid(entry.get("id"))), derived)
+
+    fork_marker = (forked or {}).get("sessionId")
+    parent = copied or stripped or derived or fork_marker
+    continuation = bool(parent and (parent == stripped or (forked and parent == forked["sessionId"]
+                                                            and forked.get("operation") == "rewind")))
     mtime, _, birth = signature
-    return dict(parent=parent, continuation=continuation, birth=birth, mtime=mtime / 1e9)
+    if copied and first_own:
+        try:
+            birth = datetime.fromisoformat(first_own.replace("Z", "+00:00")).timestamp()
+        except (ValueError, AttributeError, OverflowError):
+            pass
+    marked_parent = stripped or fork_marker
+    return dict(parent=parent, continuation=continuation, birth=birth, mtime=mtime / 1e9,
+                parent_corrected=bool(marked_parent and parent != marked_parent))
 
 
 def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME):
@@ -230,7 +258,8 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
     """Return member -> branch, member -> lineage, new split roots, and abandoned copies.
 
     Creation order breaks native sibling ties. Once a split has been observed, remember
-    it even after the original is removed. Explicit strip/rewind edges always continue.
+    it even after the original is removed. If ancestry corrects a stale parent marker,
+    apply the continuation rule to the actual parent. Explicit strip/rewind edges always continue.
     """
     live, tracked, splits = set(live), set(tracked), set(splits)
     parents = {sid: f["parent"] for sid, f in facts.items() if f.get("parent")}
@@ -245,6 +274,7 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
 
     abandoned = set()
     new_splits = set()
+    corrected_splits = set()
     for parent, siblings in children.items():
         def created(sid):
             f = facts.get(sid, {})
@@ -255,20 +285,23 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
             if sid in explicit:
                 continuation = True
                 continue
-            if sid in splits:
-                continue
-            birth = facts.get(sid, {}).get("birth", 0)
+            fact = facts.get(sid, {})
+            birth = fact.get("birth", 0)
             parent_active = parent in live or (birth and facts.get(parent, {}).get("mtime", 0) > birth + 120)
+            if sid in splits and not (fact.get("parent_corrected") and birth and parent in facts and not parent_active):
+                continue
             if not continuation and not parent_active:
                 continuation = True
+                if sid in splits:
+                    corrected_splits.add(sid)
                 continue
-            own_activity = (not birth or facts.get(sid, {}).get("mtime", 0) > birth + 60)
+            own_activity = (not birth or fact.get("mtime", 0) > birth + 60)
             if sid in live or sid in tracked or sid in children or own_activity:
                 new_splits.add(sid)
             else:
                 abandoned.add(sid)
 
-    split_roots = (splits | new_splits) - explicit
+    split_roots = (splits | new_splits) - explicit - corrected_splits
     ids, roots = {}, {}
     for sid in sorted(set(facts) | set(parents) | set(parents.values()) | live):
         chain = {}
