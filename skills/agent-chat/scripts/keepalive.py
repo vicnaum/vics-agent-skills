@@ -573,6 +573,9 @@ def turn_ended(path, tail_bytes=2_000_000):
                 last = "open"
                 continue
             msg = r.get("message") or {}
+            if r.get("isApiErrorMessage"):
+                last = "ended"   # the turn stopped on an API error (usage limit, overload...): Claude is at its prompt
+                continue
             if msg.get("model") == "<synthetic>":
                 continue
             last = "ended" if msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens") else "open"
