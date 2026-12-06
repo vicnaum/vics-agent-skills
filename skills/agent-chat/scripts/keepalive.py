@@ -666,6 +666,10 @@ def evaluate(r, holds, holders=1, full=False):
     if not path:
         return "skip", f"{label}: no transcript", None, None, "no transcript"
     hold = holds.get(sid)
+    if status == "busy" and turn_ended(path):
+        # "False busy": Claude keeps status busy while subagents/background work run, but the main turn has
+        # ended and the prompt is idle; nothing keeps the cache warm, so treat it like a background shell.
+        status = "shell"
     blocked = None
     if status not in ("idle", "shell"):
         blocked = f"status {status}"
