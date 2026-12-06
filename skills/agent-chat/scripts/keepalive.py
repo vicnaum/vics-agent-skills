@@ -513,6 +513,10 @@ def scan_transcript(path, proc_start, tail_bytes=None):
                             extend_until = max(extend_until or 0, (ts or time.time())
                                                + min(float(m.group(2)), CFG["MAX_EXTEND_H"]) * 3600)
                             stop_seen = False
+            if r.get("isApiErrorMessage"):
+                # the newest dispatch was answered, with an error (usage limit, overload): nothing is in flight
+                last_ref = last_dispatch_id
+                continue
             u = msg.get("usage")
             if not u or msg.get("model") in (None, "<synthetic>"):
                 continue
