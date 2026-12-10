@@ -134,16 +134,19 @@ def _make_user_survivor(obj, marker: str) -> None:
 
 def _build_marker(from_pos: int, to_pos: int, count: int,
                   rel_dir: str, summary: str | None,
-                  range_objs) -> str:
+                  range_objs, include_preview=True) -> str:
     s = summary if summary is not None else DEFAULT_SUMMARY
+    header = (f'<persisted-range from="{from_pos}" to="{to_pos}" count="{count}">\n'
+              f'Saved to: {rel_dir} ({count} files)\n'
+              f'Summary: {s}\n')
+    if not include_preview:
+        return header + "</persisted-range>"
     head_excerpts = [_excerpt(o) for o in range_objs[:PREVIEW_MAX_MSGS]]
     if count > PREVIEW_MAX_MSGS:
         head_excerpts.append(f"[... {count - PREVIEW_MAX_MSGS} more]")
     preview = "\n".join(head_excerpts)
     return (
-        f'<persisted-range from="{from_pos}" to="{to_pos}" count="{count}">\n'
-        f'Saved to: {rel_dir} ({count} files)\n'
-        f'Summary: {s}\n'
+        header +
         f'\n'
         f'Preview:\n'
         f'{preview}\n'
@@ -153,7 +156,8 @@ def _build_marker(from_pos: int, to_pos: int, count: int,
 
 def compact_range(session_path, from_pos: int, to_pos: int,
                   summary: str | None = None,
-                  dry_run: bool = False, no_backup: bool = False):
+                  dry_run: bool = False, no_backup: bool = False, *,
+                  detached_fork: bool = False):
     """Collapse messages [from_pos..to_pos] (inclusive) to one survivor.
 
     Returns a stats dict.
@@ -167,7 +171,7 @@ def compact_range(session_path, from_pos: int, to_pos: int,
     if from_pos < 0 or to_pos >= n:
         raise IndexError(f"range {from_pos}..{to_pos} out of chain (0-{n-1})")
 
-    if to_pos == n - 1:
+    if to_pos == n - 1 and not detached_fork:
         raise RangeRefused(
             f"refusing: range {from_pos}..{to_pos} includes the leaf message"
         )
@@ -175,7 +179,7 @@ def compact_range(session_path, from_pos: int, to_pos: int,
     range_objs = chain[from_pos:to_pos + 1]
 
     # Idempotency: single-message range that's already a <persisted-range>
-    if len(range_objs) == 1 and _is_already_collapsed(range_objs[0]):
+    if len(range_objs) == 1 and _is_already_collapsed(range_objs[0]) and not detached_fork:
         o = range_objs[0]
         if o.get("type") != "user":
             # Survivor from an older build left on a hidden envelope type:
@@ -231,13 +235,15 @@ def compact_range(session_path, from_pos: int, to_pos: int,
         for o in range_objs:
             uid = o.get("uuid", "unknown")
             p = out_dir / f"{uid}.json"
+            if detached_fork and (p.parent != out_dir or Path(str(uid)).name != uid):
+                raise ValueError("invalid message UUID for an offload")
             p.write_text(json.dumps(o, ensure_ascii=False, indent=2),
                          encoding="utf-8")
             sidecar_paths.append(p)
 
     # Build the marker
     marker = _build_marker(from_pos, to_pos, len(range_objs), rel_dir,
-                           summary, range_objs)
+                           summary, range_objs, include_preview=not detached_fork)
 
     # Compute survivor: the FIRST message in the range. Replace its content
     # with the marker and turn it into a plain user message; keep uuid,

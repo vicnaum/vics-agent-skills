@@ -219,7 +219,7 @@ def effective_parent(obj, relink):
     return obj.get("parentUuid")
 
 
-def walk_active_chain(objects, uuid_index=None, relink=None):
+def walk_active_chain(objects, uuid_index=None, relink=None, *, leaf_uuid=None):
     """Walk from the last non-sidechain leaf back to root, return in
     chronological order — the conversation Claude Code loads and sends.
 
@@ -234,12 +234,13 @@ def walk_active_chain(objects, uuid_index=None, relink=None):
     dropped = relink["dropped"]
 
     # The leaf: the last user/assistant message in the file that CC keeps.
-    leaf = None
-    for obj in reversed(objects):
-        if (obj.get("type") in ("user", "assistant") and not obj.get("isSidechain")
-                and obj.get("uuid") not in dropped):
-            leaf = obj
-            break
+    leaf = uuid_index.get(leaf_uuid)
+    if leaf_uuid is None:
+        for obj in reversed(objects):
+            if (obj.get("type") in ("user", "assistant") and not obj.get("isSidechain")
+                    and obj.get("uuid") not in dropped):
+                leaf = obj
+                break
 
     if leaf is None:
         return []

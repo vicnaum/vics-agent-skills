@@ -565,6 +565,23 @@ def cmd_chain(args):
     return {"chain": rows}
 
 
+def cmd_size_map(args):
+    from lib.distill import size_map
+    previous = json.loads(Path(args.continue_from).read_text(encoding="utf-8")) if args.continue_from else {}
+    result = size_map(args.session, args.end_offset, args.leaf_uuid, args.free_tokens,
+                      previous.get("retained", ()), previous.get("retained_ends", ()))
+    for line in result["map"]["lines"]:
+        print(line)
+    return result
+
+
+def cmd_distill_ranges(args):
+    from lib.distill import build_ranges
+    spec = json.loads(Path(args.summaries_file).read_text(encoding="utf-8"))
+    return build_ranges(args.session, spec["end"], spec.get("leaf"), spec["digest"],
+                        spec["epochs"], spec["title"])
+
+
 def cmd_snapshot(args):
     """Explicitly create (or refresh) the .pending copy of a session."""
     from lib.pending import create_snapshot
@@ -922,6 +939,19 @@ def main():
     p_chain.add_argument("session", help="Path to session JSONL file")
     p_chain.set_defaults(func=cmd_chain)
 
+    p_size_map = subparsers.add_parser("size-map", help="Size complete user turns on the active chain")
+    p_size_map.add_argument("session")
+    p_size_map.add_argument("--end-offset", type=int)
+    p_size_map.add_argument("--leaf-uuid")
+    p_size_map.add_argument("--free-tokens", type=int, help="Available context tokens for the map budget")
+    p_size_map.add_argument("--continue-from", help="Previous distillation receipt for the same branch")
+    p_size_map.set_defaults(func=cmd_size_map)
+
+    p_distill = subparsers.add_parser("distill-ranges", help="Build and verify a staged fork from a range plan")
+    p_distill.add_argument("session")
+    p_distill.add_argument("--summaries-file", required=True)
+    p_distill.set_defaults(func=cmd_distill_ranges)
+
     # snapshot — explicit copy-first entry point (mutating commands also
     # auto-create this on first use)
     p_snapshot = subparsers.add_parser(
@@ -1136,7 +1166,8 @@ def main():
                            help="Print only the path (for $(...) capture)")
     p_current.set_defaults(func=cmd_current)
 
-    for command in (p_strip_all, p_compact_range, p_persist_range, p_reset_usage, p_apply, p_verify, p_chain):
+    for command in (p_strip_all, p_compact_range, p_persist_range, p_reset_usage, p_apply, p_verify, p_chain,
+                    p_size_map, p_distill):
         command.add_argument("--json", dest="json_output", action="store_true", help="Print one JSON result")
 
     args = parser.parse_args()

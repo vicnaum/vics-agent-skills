@@ -123,7 +123,9 @@ def fork_session(session_path, *,
                  new_session_id: str | None = None,
                  custom_title: str | None = None,
                  operation: str | None = None,
-                 at: str | None = None) -> Path:
+                 at: str | None = None,
+                 envelopes=None,
+                 staged: bool = False) -> Path:
     """Fork `session_path` to a new sibling JSONL. Returns the new path.
 
     `new_session_id`: override; defaults to a fresh UUID.
@@ -139,11 +141,13 @@ def fork_session(session_path, *,
 
     project_dir = src.parent
     new_sid = new_session_id or str(_uuid.uuid4())
-    dst = project_dir / f"{new_sid}.jsonl"
-    if dst.exists():
+    published = project_dir / f"{new_sid}.jsonl"
+    dst = published.with_suffix(".distill-pending") if staged else published
+    if dst.exists() or published.exists():
         raise FileExistsError(f"fork target already exists: {dst}")
 
-    envelopes = _read_envelopes(src)
+    if envelopes is None:
+        envelopes = _read_envelopes(src)
     if not envelopes:
         raise ValueError(f"source session is empty: {src}")
 
