@@ -39,11 +39,14 @@
 #                                           keep idle sessions' prompt cache warm while a wake is due
 #                                           (background task / shell, or agent-chat DMs in the last 12 h):
 #                                           a 1-word ping at ~50 min instead of a full cache re-write later
-#   agent-chat status [<name>]              live state of an agent: busy|idle|waiting|dead|stopped|offline
+#   agent-chat status [<name>]              live state of an agent: busy|idle|waiting|blocked|dead|stopped|offline
 #                                           (Claude Code's own session record first; else title glyph +
 #                                           hook fallback + process liveness); "idle (bg shell ...)" =
 #                                           Claude says busy/shell but sits at its prompt while a
-#                                           background shell runs (woken and idle-alerted like idle)
+#                                           background shell runs (woken and idle-alerted like idle);
+#                                           "blocked (Prompt is too long ...)" = a Claude session whose
+#                                           context is full: background job record says blocked, or an
+#                                           idle pane's latest output is that error (send warns, never wakes)
 #   agent-chat nudge <name> [text] [--force] wake it: Claude Code inbox socket (no typing), else type a
 #                                           wake-up line + Enter into its terminal (refuses while someone
 #                                           types in that pane; --force overrides)
@@ -78,9 +81,10 @@
 #   agent-chat watch <name...> [--interval 60] [--idle-alert MIN] [--busy-alert MIN] [--respawn] [--report-to <name>]
 #                                           blocking watchdog for an orchestrator's BACKGROUND shell: exits
 #                                           with a report when an agent is dead, filter-tripped, errored,
-#                                           usage-limited, has stuck input, idles too long or (--busy-alert)
+#                                           usage-limited, context-full ("Prompt is too long") or otherwise
+#                                           blocked, has stuck input, idles too long or (--busy-alert)
 #                                           stays busy too long (--respawn replaces dead/filter-tripped
-#                                           ones itself); then re-arm it in the same turn
+#                                           ones itself, never context-full ones); then re-arm it in the same turn
 #   agent-chat unregister [<name>]          leave the chat (default: self)
 #   agent-chat web [port]                   local web viewer (default :8787): channels, live
 #                                           messages, people with status + unread counts
@@ -500,6 +504,8 @@ cmd_send() {
         echo "  → $name is busy — hooks will deliver at its next turn boundary (not nudging)";;
       waiting)
         echo "  → $name is blocked on a prompt/dialog — NOT typing (would hit a button). It'll see the message when it resumes. Inspect: agent-chat screen $name";;
+      blocked)
+        echo "  → WARNING: $name is BLOCKED ($src) — NOT waking it: it won't process this message until its context is reduced (session-stripper strip / compact) or it is replaced by a fresh session with a handoff. Message stored.";;
       idle)
         # (false busy: its record says busy/shell only because a background
         # shell runs — it sits at its prompt, so it is woken like any idle agent)
@@ -1620,8 +1626,64 @@ cc_bg_shell_idle() {
   printf 'claude reports "%s", but its prompt is idle: no spinner, footer shows %s\n' "$(cc_field "$2" 5)" "$shells"
 }
 
+# screen_context_full <screen-text> -> the error line, rc 0, when an idle Claude
+# Code screen's LATEST output is the "Prompt is too long" API error: the last
+# transcript block above the input box (the last ❯ line and the ─── rule over
+# it) is a ⎿ line saying it. Narrow on purpose: a tool result that merely
+# prints the phrase is always followed by an assistant reply (● ...), a typed
+# prompt starts with ❯, and a working screen is never matched. "✻ ..." turn
+# summaries and wrapped continuation lines between it and the box are allowed.
+screen_context_full() {
+  screen_working "$1" && return 1
+  printf '%s\n' "$1" | awk '
+    { l[NR] = $0 }
+    /^❯/ { p = NR }
+    END {
+      if (!p) exit 1
+      e = p - 1
+      while (e > 0 && (l[e] ~ /^[[:space:]]*$/ || l[e] ~ /^[[:space:]]*─/)) e--
+      for (i = e; i > 0 && i > e - 6; i--) {
+        if (l[i] ~ /^[[:space:]]*✻/ || l[i] ~ /^[[:space:]]*$/) continue
+        if (l[i] ~ /^[[:space:]]*⎿/) {
+          if (tolower(l[i]) ~ /prompt is too long/) { print l[i]; exit 0 }
+          exit 1
+        }
+        if (l[i] ~ /^(❯|●|⏺)/) exit 1
+      }
+      exit 1
+    }' | sed 's/^[[:space:]]*//'
+  [ "${PIPESTATUS[1]}" = 0 ]
+}
+
+# cc_blocked <name> <record> -> why, rc 0, when an idle Claude Code session
+# can't take another turn: a background job whose own record (jobs/<id>/
+# state.json) says "blocked" (e.g. detail "Prompt is too long", with a "needs"
+# hint), or a pane whose screen ends in the "Prompt is too long" error. Its
+# session record keeps saying idle, so without this it looks merely idle.
+cc_blocked() {
+  local job s d needs term tb ta scr m
+  if cc_is_bg "$2"; then
+    job=$(cc_field "$2" 4)
+    s=$(job_get "$job" state); [ "$s" = blocked ] || return 1
+    d=$(job_get "$job" detail); needs=$(job_get "$job" needs)
+    printf '%s — claude, background job %s%s\n' "${d:-blocked}" "$job" "${needs:+; needs: $needs}"
+    return 0
+  fi
+  term=$(resolve_term "$1" 2>/dev/null) || return 1
+  read -r tb ta <<< "$term"
+  { [ -n "$ta" ] && [ "$tb" != bg ]; } || return 1
+  scr=$(term_screen "$tb" "$ta" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 25)
+  m=$(screen_context_full "$scr") || return 1
+  printf 'Prompt is too long — claude pane, its screen ends in: %s\n' "$m"
+}
+
+# blocked_is_context_full <why> — rc 0 when a blocked state means the context is full
+blocked_is_context_full() { printf '%s' "$1" | grep -qiE 'prompt is too long|request too large|context (window|limit)'; }
+
 # agent_state <name> -> prints "STATE\tSOURCE"
-# STATE: busy | idle | waiting | dead | stopped | offline | unknown | unlocated
+# STATE: busy | idle | waiting | blocked | dead | stopped | offline | unknown | unlocated
+# (blocked = a Claude Code session that can't take another turn — e.g. its
+#  context is full, "Prompt is too long" — until someone reduces it)
 # (unlocated = alive or not, there is no terminal we could check or type into;
 #  stopped = a Claude Code background session that isn't running — resumable)
 # A Claude agent idle at its prompt while a background shell runs is
@@ -1634,6 +1696,9 @@ agent_state() {
     st=$(cc_state "$rec")
     if [ "${st%%$'\t'*}" = busy ] && why=$(cc_bg_shell_idle "$name" "$rec"); then
       printf 'idle\tbg shell — %s\n' "$why"; return
+    fi
+    if [ "${st%%$'\t'*}" = idle ] && why=$(cc_blocked "$name" "$rec"); then
+      printf 'blocked\t%s\n' "$why"; return
     fi
     printf '%s\n' "$st"; return
   fi
@@ -1994,7 +2059,11 @@ cmd_nudge() { # name [text] [--force] — type a wake-up line + Enter (same guar
     esac
   done
   [ -n "$name" ] || die 'usage: agent-chat nudge <name> [text] [--force]'
-  local sock
+  local sock st
+  if [ "$(reg_get "$name" cli)" = claude ]; then
+    st=$(agent_state "$name")
+    [ "${st%%$'\t'*}" = blocked ] && echo "agent-chat: WARNING: $name is BLOCKED (${st#*$'\t'}) — it won't process this until its context is reduced (session-stripper strip / compact) or it is replaced by a fresh session with a handoff" >&2
+  fi
   if [ "$(reg_get "$name" cli)" = claude ] && cc_inbound_accepts "$name" && sock=$(cc_inbox "$name"); then
     [ -n "$text" ] || text="[agent-chat] you have new messages — run: agent-chat read"
     $JQ -cn --arg t "$text" '{type:"user", message:{role:"user", content:$t}}' | nc -U -w 2 "$sock" >/dev/null 2>&1 \
@@ -2827,6 +2896,12 @@ respawn_bg() {
 # Reported only (the orchestrator decides):
 #   error   — stream disconnected / retry limit / bad status
 #   limit   — usage limit hit (a respawn would not help)
+#   context-full — a Claude session got "Prompt is too long": its background
+#             job record says blocked, or an idle pane's latest output (the
+#             last block above its input box) is that error. Report gives the
+#             remedy (strip / compact / fresh session + handoff); never
+#             auto-respawned, which would lose its context
+#   blocked — a background job blocked for another reason
 #   paste   — a pasted prompt stuck unsent in the input box
 #   idle    — idle longer than --idle-alert minutes (it may have just stopped);
 #             includes a Claude agent idle at its prompt while a background
@@ -2921,6 +2996,10 @@ Re-arm (as a background shell again): agent-chat watch $argv"
         dead)    kind=dead;;
         offline) kind=offline;;
         stopped) kind=stopped;;
+        blocked)
+          # its signature carries the reason; never auto-respawned (would lose its context)
+          if blocked_is_context_full "$why"; then kind=context-full; else kind=blocked; fi
+          line="${why%% — *}";;
         unlocated) kind=unlocated; line="$why";;
         busy)
           if [ "$busy_min" -gt 0 ]; then
@@ -2957,7 +3036,7 @@ Re-arm (as a background shell again): agent-chat watch $argv"
       # every condition must hold on two polls in a row: not a frame mid-redraw,
       # not one bad terminal snapshot (idle is already a long-lived condition)
       case "$kind" in
-        dead|offline|stopped|unlocated|filter|error|limit|paste)
+        dead|offline|stopped|blocked|context-full|unlocated|filter|error|limit|paste)
           pend=$(cat "$WATCH_DIR/$n.pending" 2>/dev/null)
           [ "$pend" = "$sig" ] || { printf '%s' "$sig" > "$WATCH_DIR/$n.pending"; continue; };;
       esac
@@ -2967,6 +3046,14 @@ Re-arm (as a background shell again): agent-chat watch $argv"
         dead)    out="DEAD — its $(reg_get "$n" cli) exited/crashed ($why)";;
         offline) out="OFFLINE — $why";;
         stopped) out="STOPPED — $why (never auto-respawned: resuming keeps its context, a respawn would not)";;
+        context-full)
+          out="CONTEXT FULL (Prompt is too long) — $why. It can't take another turn: messages to it won't be processed. Remedy: shrink its context"
+          case "$why" in
+            *"background job"*) out="$out — background session: strip its transcript with session-stripper and reload it with the respawn skill, or claude attach $(printf '%s' "$why" | sed -n 's/.*background job \([^ ;]*\).*/\1/p') and /compact";;
+            *) out="$out — strip it with session-stripper and respawn it, or /compact in its pane (agent-chat type $n \"/compact\" + agent-chat key $n enter)";;
+          esac
+          out="$out. Stripping tool output alone may not be enough when the transcript is mostly dialogue. Or replace it with a fresh session plus a handoff. Never auto-respawned: a respawn would lose its context";;
+        blocked) out="BLOCKED — $why (look: agent-chat screen $n; never auto-respawned)";;
         unlocated) out="UNLOCATED — cannot watch this worker ($why); terminal control and auto-respawn are disabled";;
         filter)  out="CONTENT-FILTER TRIP — the chat is gated (do NOT type into it)";;
         error)   out="ERROR — $(printf '%s' "$line" | sed 's/^[[:space:]]*//' | cut -c1-160)";;
