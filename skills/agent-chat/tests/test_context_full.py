@@ -6,12 +6,15 @@ fake records around a real `sleep`, fake screens through a stubbed term_screen.
 Run: python3 -m unittest discover -s skills/agent-chat/tests -v
 """
 import json
+import time
 import unittest
 
 from test_background_sessions import BackgroundCase, JOB
 from test_terminal_ownership import TID
 
 NEEDS = 'request too large — /compact or trim · Prompt is too long'
+HUMAN_DETAIL = 'debug server unreachable; cold-start run waiting on Victor'
+HUMAN_NEEDS = 'Victor: run the cold-start procedure on the camera, then tc-lead sends "done"'
 
 # idle pane whose latest output is the API error (Claude Code 2.1 layout)
 PANE_FULL = '''● Stripped 40% of the tool output; reloading now.
@@ -50,6 +53,13 @@ class ContextFullCase(BackgroundCase):
     def blocked_job(self, detail='Prompt is too long', needs=NEEDS):
         (self.home/'.claude/jobs'/JOB/'state.json').write_text(json.dumps(
             {'state': 'blocked', 'detail': detail, 'needs': needs, 'sessionId': TID}))
+
+    def human_job(self, updated=None):
+        # blocked, but merely waiting for a human: it still takes messages
+        rec = {'state': 'blocked', 'detail': HUMAN_DETAIL, 'needs': HUMAN_NEEDS, 'sessionId': TID}
+        if updated is not None:
+            rec['updatedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S.123Z', time.gmtime(updated))
+        (self.home/'.claude/jobs'/JOB/'state.json').write_text(json.dumps(rec))
 
     def pane(self, screen):
         self.record(kind='interactive', jobId=None, status='idle')
@@ -91,6 +101,20 @@ class StateTest(ContextFullCase):
         r = self.shell(self.reg() + 'cmd_status peer\n')
         self.assertRegex(r.stdout, r'^peer +blocked  \(Prompt is too long')
 
+    def test_job_blocked_on_a_human_is_waiting_not_blocked(self):
+        self.human_job()
+        r = self.shell(self.reg() + 'agent_state peer\n')
+        self.assertEqual(r.stdout.rstrip('\n'),
+                         f'waiting\tblocked: {HUMAN_DETAIL}; needs: {HUMAN_NEEDS} — claude, background job {JOB}',
+                         r.stderr)
+        r = self.shell(self.reg() + 'cmd_status peer\n')
+        self.assertRegex(r.stdout, r'^peer +waiting  \(blocked: debug server unreachable')
+
+    def test_context_full_marker_in_needs_alone_is_blocked(self):
+        self.blocked_job(detail='', needs='request too large — /compact or trim')
+        r = self.shell(self.reg() + 'agent_state peer\n')
+        self.assertEqual(r.stdout.split('\t')[0], 'blocked', r.stdout + r.stderr)
+
     def test_working_or_busy_job_is_not_blocked(self):
         self.assertEqual(self.shell(self.reg() + 'agent_state peer\n').stdout.split('\t')[0], 'idle')
         self.blocked_job(); self.record(status='busy')
@@ -128,10 +152,29 @@ class WatchTest(ContextFullCase):
         self.assertNotIn('CONTEXT FULL', r.stdout)
         self.assertTrue((self.home/'chat/watch/peer.pending').exists())
 
-    def test_other_blocked_reason_is_reported_as_blocked(self):
-        self.blocked_job(detail='waiting for an MCP server', needs='')
-        r = self.watch(self.reg('bg', JOB))
-        self.assertIn('peer: BLOCKED — waiting for an MCP server', r.stdout)
+    def test_waiting_on_human_is_not_context_full_nor_immediate(self):
+        self.human_job(updated=time.time() - 30)
+        for args in ('', '--idle-alert 5'):
+            with self.subTest(args=args):
+                r = self.watch(self.reg('bg', JOB), args, polls=4)
+                self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+                self.assertNotIn('needs attention', r.stdout)
+
+    def test_waiting_on_human_past_idle_alert_fires_once(self):
+        since = int(time.time()) - 2 * 3600
+        self.human_job(updated=since)
+        r = self.watch(self.reg('bg', JOB), '--idle-alert 30 --respawn')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('peer: WAITING ON A HUMAN for 120m — blocked: ' + HUMAN_DETAIL, r.stdout)
+        self.assertNotIn('CONTEXT FULL', r.stdout)
+        self.assertEqual(self.trace.read_text(), '')     # never auto-respawned
+        sig = (self.home/'chat/watch/peer.reported').read_text()
+        self.assertEqual(sig, f'waiting-on-human|{TID}|{since}')
+        # re-armed, and its record updated meanwhile: same spell -> quiet
+        self.human_job(updated=since + 600)
+        r = self.watch(self.reg('bg', JOB), '--idle-alert 30', polls=4)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertNotIn('needs attention', r.stdout)
 
     def test_pane_context_full_fires(self):
         r = self.watch(self.pane(PANE_FULL))
@@ -160,6 +203,30 @@ class SendTest(ContextFullCase):
         self.blocked_job()
         r = self.shell(self.reg() + 'cc_inbound_accepts() { return 1; }\ncmd_nudge peer\n')
         self.assertIn('WARNING: peer is BLOCKED', r.stderr)
+
+    def test_send_delivers_and_wakes_a_job_waiting_on_a_human(self):
+        self.human_job()
+        # the real wake path, down to the inbox push
+        r = self.shell(self.reg('bg', JOB) +
+                       '"$JQ" -n \'{name:"me",session_id:"x",cli:"claude",home_room:"general",rooms:["general"]}\' > "$REG/me.json"\n'
+                       'AS_NAME=me\ncc_push() { echo "PUSH $1" >> "$TRACE"; return 0; }\n'
+                       'cmd_send "done" --to peer\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('WARNING', r.stdout + r.stderr)
+        self.assertNotIn('BLOCKED', r.stdout + r.stderr)
+        self.assertIn('peer is waiting (blocked: ' + HUMAN_DETAIL, r.stdout)
+        self.assertIn('delivered to its inbox (woken without typing)', r.stdout)
+        self.assertEqual(self.trace.read_text(), 'PUSH peer\n')
+
+    def test_nudge_wakes_a_job_waiting_on_a_human_without_warning(self):
+        self.human_job()
+        r = self.shell(self.reg('bg', JOB) +
+                       'cc_inbound_accepts() { return 0; }\ncc_inbox() { echo /tmp/fake.sock; }\n'
+                       'nc() { cat >/dev/null; echo "NC $*" >> "$TRACE"; }\ncmd_nudge peer\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('WARNING', r.stderr)
+        self.assertIn('ok (inbox)', r.stdout)
+        self.assertEqual(self.trace.read_text(), 'NC -U -w 2 /tmp/fake.sock\n')
 
 
 if __name__ == '__main__':
