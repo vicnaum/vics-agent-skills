@@ -230,7 +230,17 @@ def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME):
     """Index all forks in the selected projects, even if a kept branch has aged out."""
     if not sids and not paths:
         return {}
-    indexed = {p.stem: p for p in (claude_home / "projects").glob("*/*.jsonl") if SESSION_ID.fullmatch(p.stem)}
+    # A session id can exist in several project folders (older Claude copied a session when it was resumed from
+    # another folder): keep the most recently written copy, which is the one that continued.
+    indexed = {}
+    for p in (claude_home / "projects").glob("*/*.jsonl"):
+        if SESSION_ID.fullmatch(p.stem):
+            other = indexed.get(p.stem)
+            try:
+                if other is None or p.stat().st_mtime > other.stat().st_mtime:
+                    indexed[p.stem] = p
+            except OSError:
+                continue
     indexed.update((p.stem, p) for p in map(Path, paths))
     dirs = {indexed[sid].parent for sid in sids if sid in indexed}
     dirs.update(Path(p).parent for p in paths)
