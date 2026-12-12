@@ -1,15 +1,15 @@
-"""Overlay the thermal matrix on the iPhone camera photo with the measured camera geometry.
+"""Overlay the thermal matrix on the iPhone camera photo.
 
-Usage: python3 overlay.py <photo.heic> <visible.png> <out.jpg> [--band LOW HIGH] [--shift DX DY]
+Usage: python3 overlay.py <photo.heic> <visible.png> <out.jpg> [--band LOW HIGH] [--nominal] [--force] [--shift DX DY]
   visible.png   image 1 of the HEIC: swift extract_image.swift photo.heic 1 visible.png
   --band        paint only pixels between LOW and HIGH degrees C, in red
-  --shift       extra offset in photo pixels, to correct parallax on near subjects
+  --nominal     skip the automatic alignment and use the typical rotation and offset
+  --force       use the automatic alignment even when its confidence is low (check the result by eye)
+  --shift       extra offset in photo pixels, for a manual correction
 
-Needs numpy and Pillow. Geometry measured 2026-12-12 on an iPhone 16 Pro Max, 4 photos of a scene
-50-100+ m away, phone upright: thermal FOV 41.7 x 53.9 deg (+-0.5), thermal picture turned 2.5 deg
-clockwise, its centre 5 px right and 53 px up in a 1512x2016 photo. Rotation and offset depend on
-how the camera sits in the port, so expect them to differ a little after a replug. For upside-down
-captures the offset and rotation have not been measured.
+By default align.py finds rotation and offset from the edges both images share. When that is not
+trustworthy (blank wall, no common edges) the typical values are used and the output says so.
+Needs numpy and Pillow.
 """
 import math
 import sys
@@ -17,12 +17,8 @@ import sys
 import numpy as np
 from PIL import Image
 
+from align import fit, nominal_pose, photo_scale
 from thermalcam_read import read
-
-THERMAL_SHORT_FOV = 41.7
-CLOCKWISE_DEG = 2.5
-CENTRE_OFFSET = (5 / 1512, -53 / 2016)  # fractions of the photo size
-
 
 def option(name, count):
     if name not in sys.argv:
@@ -35,9 +31,17 @@ def main() -> None:
     meta, rows = read(sys.argv[1])
     t = np.array(rows)
     photo = Image.open(sys.argv[2]).convert("RGB")
-    visible = next(i for i in meta["images"] if i.get("role") == "visible")
-    focal = (photo.height / 2) / math.tan(math.radians(visible["horizontalFOVDegrees"] / 2))
-    scale = focal * math.tan(math.radians(THERMAL_SHORT_FOV / 2)) / (t.shape[1] / 2)
+    scale = photo_scale(meta, photo.height)
+    clockwise, ox, oy = nominal_pose(meta, *photo.size)
+    how = "typical rotation and offset (not fitted to this photo)"
+    if "--nominal" not in sys.argv:
+        got = fit(meta, rows, photo)
+        quality = f"peak {got['peak']:.2f}, margin {got['margin']:.2f}"
+        if got["ok"] or "--force" in sys.argv:
+            clockwise, ox, oy = got["clockwise"], got["dx"], got["dy"]
+            how = ("fitted to this photo" if got["ok"] else "LOW-CONFIDENCE fit, forced") + f" ({quality})"
+        else:
+            how += f"; automatic alignment rejected ({quality})"
 
     band = option("--band", 2)
     if band:
@@ -55,15 +59,16 @@ def main() -> None:
     layer = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
 
     dx, dy = option("--shift", 2) or (0, 0)
-    cx = photo.width * (0.5 + CENTRE_OFFSET[0]) + dx
-    cy = photo.height * (0.5 + CENTRE_OFFSET[1]) + dy
-    a = math.radians(CLOCKWISE_DEG)
+    cx = photo.width / 2 + ox + dx
+    cy = photo.height / 2 + oy + dy
+    a = math.radians(clockwise)
     c, s = math.cos(a) / scale, math.sin(a) / scale
     # Output (photo) pixel -> matrix pixel.
     inverse = (c, s, t.shape[1] / 2 - c * cx - s * cy, -s, c, t.shape[0] / 2 + s * cx - c * cy)
     warped = layer.transform(photo.size, Image.Transform.AFFINE, inverse, Image.Resampling.BILINEAR)
     Image.alpha_composite(photo.convert("RGBA"), warped).convert("RGB").save(sys.argv[3], quality=90)
-    print(f"saved {sys.argv[3]}; scale {scale:.2f} photo px per thermal px")
+    print(f"saved {sys.argv[3]}: {how}; {clockwise:+.1f} deg, centre {ox + dx:+.0f},{oy + dy:+.0f} px, "
+          f"scale {scale:.2f}")
 
 
 if __name__ == "__main__":
