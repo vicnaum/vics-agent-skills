@@ -398,8 +398,18 @@ class HeldPass(unittest.TestCase):
                 f.write(json.dumps(record) + "\n")
 
     def run_pass(self, age):
-        with patch.object(ka.time, "time", return_value=self.sent_at + age * 60):
+        with patch.object(ka.time, "time", return_value=self.sent_at + age * 60), \
+                patch.object(ka, "keep_awake") as self.keep_awake:
             ka.main()
+
+    def test_keeps_the_mac_awake_only_while_a_held_session_is_warm(self):
+        self.run_pass(5)
+        self.keep_awake.assert_called_once()
+        self.run_pass(90)
+        self.keep_awake.assert_not_called()
+        with patch.object(ka, "load_holds", return_value={}):
+            self.run_pass(5)
+        self.keep_awake.assert_not_called()
 
     def read_log(self):
         return self.log.read_text() if self.log.exists() else ""

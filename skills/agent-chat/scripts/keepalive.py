@@ -67,6 +67,7 @@ CFG = {
     "WINDOW_MAX": 56,      # ...and not longer ago
     "MIN_CTX": 50_000,     # smaller contexts are cheap to re-write anyway
     "CHECK_AFTER_H": 10,   # waiting this long -> ask the session to check on the work instead of pinging
+    "KEEP_AWAKE": True,    # plugged in, don't let the Mac sleep while a held session is still warm
     "MAX_EXTEND_H": 48,    # longest wait a session may ask for in one CHECK answer
     "DM_WINDOW_H": 12,     # an agent-chat DM within this many hours counts as coordinating
     "IDLE_CAP_H": 0,       # 0 = never keep a session with nothing pending warm
@@ -772,8 +773,23 @@ def run_keepalive(dry, verbose):
         run_pass(dry, verbose)
 
 
+AWAKE_SECS = 900    # outlives a late pass; without holds the last assertion simply runs out
+
+
+def keep_awake():
+    """Plugged in, stop the Mac from idle-sleeping until well past the next pass: a sleeping Mac sends no pings
+    and every held cache expires. -s only applies on AC power, and the display may still turn off.
+    A new session: launchd ends what is left in the job's process group when the pass exits."""
+    try:
+        subprocess.Popen(["/usr/bin/caffeinate", "-s", "-t", str(AWAKE_SECS)], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log(f"could not keep the Mac awake: {e}")
+
+
 def run_pass(dry, verbose):
     holds = load_holds()
+    held_warm = False
     sent = read_json(SENT, {})
     skip_path = os.path.join(BASE, "keepalive-skipped.json")
     previous_skips = read_json(skip_path, {})
@@ -813,6 +829,11 @@ def run_pass(dry, verbose):
         label = session_label(sid, r.get("name"))
         try:
             action, line, _, facts, reason = evaluate(r, holds, holders[sid])
+            if sid in holds and not held_warm and facts and facts["age_min"] is not None \
+                    and facts["age_min"] <= CFG["WINDOW_MAX"]:
+                held_warm = True
+                if not dry and CFG["KEEP_AWAKE"]:
+                    keep_awake()
             if action != "skip" and sent.get(sid) == facts["req_sent"]:
                 action, reason = "skip", "already pinged for this request"
                 line += f" - {reason}"
