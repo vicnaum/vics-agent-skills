@@ -4,11 +4,12 @@ Usage: python3 overlay.py <photo.heic> <visible.png> <out.jpg> [--band LOW HIGH]
   visible.png   image 1 of the HEIC: swift extract_image.swift photo.heic 1 visible.png
   --band        paint only pixels between LOW and HIGH degrees C, in red
   --nominal     skip the automatic alignment and use the typical rotation and offset
-  --force       use the automatic alignment even when its confidence is low (check the result by eye)
+  --force       use the automatic alignment even when it found no match
   --shift       extra offset in photo pixels, for a manual correction
 
-By default align.py finds rotation and offset from the edges both images share. When that is not
-trustworthy (blank wall, no common edges) the typical values are used and the output says so.
+By default align.py finds rotation and offset from the edges both images share. A weak match is still
+used and labelled BEST FIT. With no match at all (blank wall, covered lens) the typical values are
+used and the output says so.
 Needs numpy and Pillow.
 """
 import math
@@ -37,9 +38,11 @@ def main() -> None:
     if "--nominal" not in sys.argv:
         got = fit(meta, rows, photo)
         quality = f"peak {got['peak']:.2f}, margin {got['margin']:.2f}"
-        if got["ok"] or "--force" in sys.argv:
+        if got["quality"] != "none" or "--force" in sys.argv:
             clockwise, ox, oy = got["clockwise"], got["dx"], got["dy"]
-            how = ("fitted to this photo" if got["ok"] else "LOW-CONFIDENCE fit, forced") + f" ({quality})"
+            how = {"good": "fitted to this photo",
+                   "best-fit": "BEST FIT, weak match: objects at other distances will be off, check by eye",
+                   "none": "UNRELIABLE fit, forced"}[got["quality"]] + f" ({quality})"
         else:
             how += f"; automatic alignment rejected ({quality})"
 

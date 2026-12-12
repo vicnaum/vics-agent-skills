@@ -83,7 +83,11 @@ def _warp(a, scale, clockwise, size):
 
 
 def fit(meta, celsius, photo):
-    """Returns dict(clockwise, dx, dy, peak, margin, ok). Offsets are in photo pixels."""
+    """Returns dict(clockwise, dx, dy, peak, margin, quality). Offsets are in photo pixels.
+
+    quality: "good", "best-fit" (weak but clearly better than any other position, typically a scene
+    with objects at several distances) or "none" (do not use).
+    """
     width, height = photo.size
     shrink = height / GRID_HEIGHT
     grey = np.asarray(photo.convert("L").resize((round(width / shrink), GRID_HEIGHT), Image.Resampling.BOX), dtype=np.float64)
@@ -140,14 +144,19 @@ def fit(meta, celsius, photo):
     runner_up = float(np.max(np.where(far[None], maps, -1)))
     at_border = iy in (0, len(ys) - 1) or ix in (0, len(xs) - 1) or k in (0, len(angles) - 1)
     margin = peak - runner_up
+    if not at_border and peak >= GOOD[0] and margin >= GOOD[1]:
+        quality = "good"
+    elif not at_border and peak >= BEST_FIT[0] and margin >= BEST_FIT[1]:
+        quality = "best-fit"
+    else:
+        quality = "none"
     return {"clockwise": float(angles[k]), "dx": float(xs[ix] * shrink), "dy": float(ys[iy] * shrink),
-            "peak": peak, "margin": margin, "at_border": bool(at_border),
-            "ok": bool(peak >= MIN_PEAK and margin >= MIN_MARGIN and not at_border)}
+            "peak": peak, "margin": margin, "at_border": bool(at_border), "quality": quality}
 
 
 # Acceptance limits, set from real pairs versus deliberately mismatched pairs (see SKILL.md).
-MIN_PEAK = 0.30
-MIN_MARGIN = 0.05
+GOOD = (0.30, 0.05)       # peak correlation, margin over the next-best position
+BEST_FIT = (0.20, 0.03)
 
 
 def main() -> None:
@@ -157,7 +166,7 @@ def main() -> None:
     got = fit(meta, rows, photo)
     print(f"fitted: {got['clockwise']:+.1f} deg clockwise, centre {got['dx']:+.0f},{got['dy']:+.0f} px "
           f"(nominal {nominal[0]:+.1f}, {nominal[1]:+.0f},{nominal[2]:+.0f}); peak {got['peak']:.2f}, "
-          f"margin {got['margin']:.2f}, at border {got['at_border']} -> {'ACCEPTED' if got['ok'] else 'REJECTED'}")
+          f"margin {got['margin']:.2f}, at border {got['at_border']} -> {got['quality']}")
 
 
 if __name__ == "__main__":
