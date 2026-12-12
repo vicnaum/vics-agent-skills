@@ -42,13 +42,13 @@ swift scripts/extract_image.swift photo.heic 1 visible.png         # image 1 (ca
 ```
 
 ## Recipes
-- **Highlight a band**, e.g. 20–23 °C: a mask `(t >= 20) & (t <= 23)`, upscaled to the thermal picture's picture rect (`Meta.images`), drawn in red over `thermal.png`. Or over the visible photo, with the caveat below.
+- **Highlight a band** on the camera photo, e.g. 20-23 °C in red: `python3 scripts/overlay.py photo.heic visible.png out.jpg --band 20 23`. Without `--band` it draws the whole thermal image semi-transparent. On the thermal picture itself, use a mask `(t >= 20) & (t <= 23)` scaled to the picture rect in `Meta.images`.
 - **Hot spots:** threshold or local maxima on `t`; report °C and x/y in matrix coordinates.
 - **Compare photos:** align by time (`Meta.capture.capturedAt`) and check `Meta.capture.gain`. High gain covers −20…150 °C; low gain covers 150…550 °C and is inaccurate at room temperature.
 - **Export for a spreadsheet:** `--csv`. For NumPy, save `np.array(rows)`.
 
 ## Caveats
-- **The visible photo is NOT pixel-aligned with the thermal matrix.** The lenses sit ~13–15 cm apart (parallax depends on distance), and the fields of view differ: thermal ≈56°×42°, the iPhone 1× wider. `Meta.geometry` holds the FOVs, focal length, orientation and `"alignment": "none"`. To overlay, register the images yourself, e.g. by matching edges of warm objects, and say that the overlay is approximate.
+- **The visible photo is NOT pixel-aligned with the thermal matrix**, but the mapping is measured: thermal FOV 41.7 x 53.9 deg, picture turned 2.5 deg clockwise, centre 5 px right and 53 px up in a 1512x2016 photo (iPhone 16 Pro Max, upright, 4 photos of a scene 50-100+ m away). `scripts/overlay.py` applies it. Use these values if `Meta.geometry` still says 56 x 42 with source `vendor (approximate)`. The lenses sit ~14 cm apart, so near subjects (under ~5 m) need an extra `--shift`; rotation and offset can change slightly after a replug. Say that overlays are approximate.
 - **Emissivity:** `Meta.capture.environment.emissivity`. 1.0 means uncorrected. Shiny metals read far too cold.
 - **Warm-up:** right after the camera is plugged in, readings can be off for up to ~1 min (being fixed in the app). Check `Meta.capture.warmingUp` if present.
 - **Lost data:** if a file was sent through a messenger or email, or converted to JPEG, the metadata is usually stripped and `read()` raises "no ThermalCam temperature data". Ask for the original file, via AirDrop, Files, or the app's Share button.
