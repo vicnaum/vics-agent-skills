@@ -5,7 +5,7 @@ description: "The user's session manager for Claude Code and Codex sessions: the
 
 # sess web: where the user sees and drives sessions
 
-sess is a local app at **http://127.0.0.1:8787** (Sess.app). The user can do all of their session work there, without any terminal windows:
+sess is a local app at **http://127.0.0.1:8787** (the Simmer app). The user can do all of their session work there, without any terminal windows:
 - **Sidebar:** projects, then the current transcript of each branch. Claude Code and Codex sit side by side.
 - **Conversation:** read from the transcript (Claude) or from the Codex daemon. Tool calls are collapsed.
 - **Message box:** the user's messages reach you as normal typed prompts. For Claude that is the session's terminal input; for Codex, a turn on your thread.
