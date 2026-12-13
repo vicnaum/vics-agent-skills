@@ -54,6 +54,11 @@ swift scripts/extract_image.swift photo.heic 1 visible.png         # image 1 (ca
   - Gaps are on purpose: outside the thermal view, or hidden from the thermal lens by something nearer.
   - The LiDAR has no value on glass, screens at an angle and beyond roughly 5 m. There the nearest measured distance is used, so a spot can be off: check important ones by eye.
   - Checked on 8 photos (0.3-5.5 m, both orientations): right by eye; 20 of 20 wrong pairs scored below the limit.
+- **Keep the thermal picture untouched, bend the photo to it** (Victor's preferred way; needs `distances:`): the camera photo redrawn from the thermal lens's viewpoint, 768x1024 = 4x the matrix.
+  ```bash
+  python3 scripts/photo_to_thermal.py photo.heic visible.png as_seen.png --edges detail.png --blend mix.png --heat heat.png
+  ```
+  `--edges` draws the photo's fine detail (letters, outlines) into the thermal colours: the most readable single picture. Temperatures keep their exact place: result pixel (x, y) is `t[y // 4, x // 4]`. Transparent parts of `as_seen.png` were hidden from the iPhone camera or lie outside its photo (close up, the lower part of the thermal picture). Thin near things (fir twigs) and glass can tear.
 - **Highlight a band without distances,** e.g. 20-23 °C in red: `python3 scripts/overlay.py photo.heic visible.png out.jpg --band 20 23`. It aligns automatically. Without `--band` it draws the whole thermal image semi-transparent. On the thermal picture itself, use a mask `(t >= 20) & (t <= 23)` scaled to the picture rect in `Meta.images`.
 - **Hot spots:** threshold or local maxima on `t`; report °C and x/y in matrix coordinates.
 - **Compare photos:** align by time (`Meta.capture.capturedAt`) and check `Meta.capture.gain`. High gain covers −20…150 °C; low gain covers 150…550 °C and is inaccurate at room temperature.
