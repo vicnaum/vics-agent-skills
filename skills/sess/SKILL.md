@@ -1,39 +1,39 @@
 ---
 name: sess
-description: "Victor's session manager for Claude Code and Codex sessions: the sess web app (http://127.0.0.1:8787, where he reads and drives sessions, answers their dialogs and sees workers nested under their parent), session states (active / parked / done) and `park` (distill into PARK NOTES, strip into a fork, stop, resume later). Use when: (1) you spawn other agents or workers - use `agent-chat spawn --bg` (with --worker for helpers), never new iTerm windows; (2) Victor wants to park / shelve a session, mark sessions done or active, or list sessions with state, context and cache; (3) reading a parked session's notes; (4) a session is asked by `sess park` to write PARK NOTES; (5) questions about sess, background sessions, or where Victor sees you. Triggers on: sess, park this session, spawn workers, spawn a codex worker, background session, session states, which sessions are parked."
+description: "The user's session manager for Claude Code and Codex sessions: the sess web app (http://127.0.0.1:8787, where they read and drive sessions, answer dialogs and see workers nested under their parent), session states (active / parked / done) and `park` (distill into PARK NOTES, strip into a fork, stop, resume later). Use when: (1) you spawn other agents or workers - use `agent-chat spawn --bg` (with --worker for helpers), never new iTerm windows; (2) the user wants to park / shelve a session, mark sessions done or active, or list sessions with state, context and cache; (3) reading a parked session's notes; (4) a session is asked by `sess park` to write PARK NOTES; (5) questions about sess, background sessions, or where the user sees you. Triggers on: sess, park this session, spawn workers, spawn a codex worker, background session, session states, which sessions are parked."
 ---
 
-# sess web: where Victor sees and drives sessions
+# sess web: where the user sees and drives sessions
 
-sess (`~/github/sess`) is a local web app at **http://127.0.0.1:8787**. It runs as the launchd agent `com.sess.web`. Victor can do all of his session work there, without any iTerm windows:
+sess is a local app at **http://127.0.0.1:8787** (Sess.app). The user can do all of their session work there, without any terminal windows:
 - **Sidebar:** projects, then the current transcript of each branch. Claude Code and Codex sit side by side.
 - **Conversation:** read from the transcript (Claude) or from the Codex daemon. Tool calls are collapsed.
-- **Message box:** his messages reach you as normal typed prompts. For Claude that is the session's terminal input; for Codex, a turn on your thread.
+- **Message box:** the user's messages reach you as normal typed prompts. For Claude that is the session's terminal input; for Codex, a turn on your thread.
 - **Dialogs as cards:** permission prompts, `AskUserQuestion` and plan approval (`ExitPlanMode`) show up as buttons. Codex command and patch approvals do too. Whoever answers first wins, the terminal or sess. So keep using these dialogs normally when you need a decision.
-- **Waking:** a closed session wakes when he writes to it. sess resumes it as a background job.
-- **Slim:** Victor can open **Slim…** on an idle or closed Claude session and continue in a smaller fork without sending a prompt. Smart uses Haiku to summarize large inline text tool results and saves each full result beside the fork.
+- **Waking:** a closed session wakes when the user writes to it. sess resumes it as a background job.
+- **Slim:** The user can open **Slim…** on an idle or closed Claude session and continue in a smaller fork without sending a prompt. Smart uses Haiku to summarize large inline text tool results and saves each full result beside the fork.
 
 ## Spawning other agents: no windows
 
-Victor is moving everything to background sessions, so a new iTerm or tmux window is clutter. Start agents headless:
+The user works with background sessions, so a new iTerm or tmux window is clutter. Start agents headless:
 
 ```
 agent-chat spawn <name> --bg [--worker] [--dir <path>] --prompt "task"                 # Claude Code background session
 agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "task"     # Codex app-server daemon thread
 ```
 - **`--worker`:** a helper for **your current task**, such as a parallel researcher, reviewer or builder that reports back to you. sess nests it under you, with its status rolled up onto your row.
-- **`--session`:** an **independent session**, for example one Victor asked you to start in another folder or for another project. It shows as its own session, marked "started by" you.
+- **`--session`:** an **independent session**, for example one the user asked you to start in another folder or for another project. It shows as its own session, marked "started by" you.
 - **Neither flag** means `auto`: a spawn into your folder or a subfolder of it counts as a worker, anything else as a session. Pass the flag when you know.
 - **Forks:** stripping and rewinding continue the branch. If a native fork and its source both continue, the fork starts a separate branch.
 - Spawns are recorded in `~/.claude/agent-chat/spawns/<child-session-id>.json`, with `spawned_by` and `role`. The new agent registers itself on agent-chat under `<name>`.
-- **Codex daemon threads** have no terminal. agent-chat delivers DMs to them with `codex queue` (an idle thread is woken). Victor opens them in sess, or with `codex resume <thread-id>`.
-- Use a window (`--tab`, `--pane`) only when Victor explicitly asks to watch a terminal.
+- **Codex daemon threads** have no terminal. agent-chat delivers DMs to them with `codex queue` (an idle thread is woken). The user opens them in sess, or with `codex resume <thread-id>`.
+- Use a window (`--tab`, `--pane`) only when the user explicitly asks to watch a terminal.
 
 ## If you are a background session
 
-- `claude --bg` sessions have no terminal. Victor uses sess, or `claude attach <job>`.
+- `claude --bg` sessions have no terminal. The user uses sess, or `claude attach <job>`.
 - Your hooks may include sess's `PermissionRequest` hook, from `~/.claude/sess/hooks-settings.json`. It only relays dialogs to the sess UI. If sess isn't running it does nothing, and the terminal dialog decides.
-- `/effort` and `/model` typed from sess save Victor's per-model defaults, the same as typing them anywhere.
+- `/effort` and `/model` typed from sess save the user's per-model defaults, the same as typing them anywhere.
 
 # sess: session states and park
 
@@ -45,7 +45,7 @@ agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "tas
 The web app uses `scripts/sess_api.py` (API version 1) for the skills integration. Stripping and verification run through the stripper CLI's JSON output.
 
 ## States per branch
-- **active**: the default. Victor will be back soon. The keepalive treats it normally.
+- **active**: the default. The user will be back soon. The keepalive treats it normally.
 - **parked**: distilled, stripped into a fork, process stopped. Nothing runs and no tokens are spent. Resume the fork later.
 - **done**: finished. Hidden from `sess ls` unless `--all`.
 

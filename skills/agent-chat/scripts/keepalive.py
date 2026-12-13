@@ -18,13 +18,13 @@ One pass (launchd runs it every 5 min; passes never overlap):
         work          a background Bash / agent / Monitor / Workflow launched by this process has no terminal
                       completion yet (structured toolUseResult ids, replayed in order: revivals, TaskStop)
         coordination  it sent or received an agent-chat DM within DM_WINDOW_H hours
-        hold          Victor asked to keep it warm (`keepalive hold <session> [hours]`)
+        hold          the user asked to keep it warm (`keepalive hold <session> [hours]`)
         idle          nothing pending: only when IDLE_CAP_H > 0
   -> one keep-alive turn per request through the session's inbox socket (never typed into a terminal),
      re-checked right before sending. The ping says what it is waiting on, so the session can answer
      "KEEPALIVE: stop" when that's no longer true.
   After CHECK_AFTER_H hours of waiting the pass sends one CHECK instead: look at the work (tools allowed) and
-  end with "KEEPALIVE: <N>h" (keep waiting N more hours: a long planned run, Victor's reply in the morning)
+  end with "KEEPALIVE: <N>h" (keep waiting N more hours: a long planned run, the user's reply in the morning)
   or "KEEPALIVE: stop". No answer = no more pings until the session does real work again.
   For an active hold, each skip reason is logged once per API request, even if the worker has disappeared.
 
@@ -123,7 +123,7 @@ def decide(*, status, age_min, ctx, stripped, pending, idle_h, reply=None, check
     """-> (action, reason). action: "ping" | "check" | "skip".
     pending: subset of {"work", "coordination"}; reply: None | "stop" | <epoch until which to keep waiting>;
     checked: a CHECK was already sent since the session's last real activity;
-    hold: <epoch> until which Victor asked to keep this session warm, overriding pending/answers/caps;
+    hold: <epoch> until which the user asked to keep this session warm, overriding pending/answers/caps;
     fresh: the last request was sent by the CURRENT process (after a restart or an in-place strip the cache
     may not match the transcript any more); exact: its send time comes from Claude Code's api-request record;
     in_flight: a newer request was already dispatched; cmd_after: a local slash command (/model, /effort, ...)
@@ -155,7 +155,7 @@ def decide(*, status, age_min, ctx, stripped, pending, idle_h, reply=None, check
     if ctx < cfg["MIN_CTX"]:
         return "skip", "small context"
     if hold and hold > now:
-        return "ping", f"held warm by Victor until {datetime.fromtimestamp(hold):%a %H:%M}"
+        return "ping", f"held warm by the user until {datetime.fromtimestamp(hold):%a %H:%M}"
     return waiting_decision(pending, idle_h, reply, checked, unacked, now, cfg)
 
 
@@ -190,10 +190,10 @@ def check_text(waiting_on, idle_h):
             f"Please check (tools allowed, keep it short, no advisor) whether that is still running and making "
             f"progress, or is stuck or finished, and deal with what you find. End your reply with one line on "
             f"its own: `KEEPALIVE: <N>h` if you should keep waiting N more hours (a long planned run, or "
-            f"waiting for Victor's reply in the morning), or `KEEPALIVE: stop` if nothing is pending.")
+            f"waiting for the user's reply in the morning), or `KEEPALIVE: stop` if nothing is pending.")
 
 
-# ---------- holds (Victor's override) ----------
+# ---------- holds (the user's override) ----------
 
 def load_holds():
     now = time.time()
@@ -693,7 +693,7 @@ def evaluate(r, holds, holders=1, full=False):
     name = agent_name(sid)
     pending, waiting = set(), []
     if hold:
-        waiting.append("Victor asked to keep this session warm until he is back")
+        waiting.append("the user asked to keep this session warm until they are back")
     if facts["pending_tasks"]:
         pending.add("work")
         waiting += list(facts["pending_tasks"].values())[:4]

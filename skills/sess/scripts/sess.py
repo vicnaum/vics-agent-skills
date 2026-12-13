@@ -51,8 +51,8 @@ NOTES_TIMEOUT = 15 * 60
 def notes_prompt(orig_sid, agent):
     reg = f"if agent-chat hasn't rebound the name, run `agent-chat register {agent}` first, " if agent else ""
     return (
-        f"[sess park] Victor is parking this session: right after your reply it will be stripped of tool output "
-        f"and thinking (every word of the dialogue stays) and closed; he'll resume the stripped copy later. "
+        f"[sess park] The user is parking this session: right after your reply it will be stripped of tool output "
+        f"and thinking (every word of the dialogue stays) and closed; they'll resume the stripped copy later. "
         f"Write PARK NOTES now as your reply. No tools, no advisor, no subagents. Use exactly this shape:\n"
         f"{BEGIN}\n"
         f"## Where we are\n(2-5 lines)\n"
