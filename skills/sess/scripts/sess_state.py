@@ -131,7 +131,7 @@ class StateStore:
             if role in ("worker", "session"):
                 branches.setdefault(branch(key), {})["role"] = role
         for key, name in sorted(names.get("sessions", {}).items(),
-                                key=lambda item: (item[1].get("by") == "victor", item[1].get("at", 0))):
+                                key=lambda item: (item[1].get("by") != "haiku", item[1].get("at", 0))):
             if name.get("name"):
                 branches.setdefault(branch(key), {}).update(name=name["name"], name_by=name.get("by"))
         for cwd, name in names.get("projects", {}).items():
