@@ -2,7 +2,9 @@
 
 The scale is known (the thermal FOV is a property of the lens). Rotation and offset change with how
 the camera sits in the port and, for near subjects, with distance (the lenses are ~14 cm apart), so
-they are searched by matching edges around the nominal values.
+they are searched by matching edges around the nominal values. Both the strength and the direction of
+the edges are compared: strength alone also fits when the picture slides along a long line, and wrong
+photos can reach the same strength score as right ones. Direction tells them apart.
 
 Usage: python3 align.py <photo.heic> <visible.png>     # prints the fitted pose and its confidence
 Needs numpy and Pillow.
@@ -19,7 +21,7 @@ THERMAL_SHORT_FOV = 41.7          # degrees, measured (+-0.5)
 NOMINAL_CLOCKWISE = 2.5           # degrees, one seating of the camera
 NOMINAL_OFFSET = (5 / 1512, -53 / 2016)  # matrix centre from photo centre, upright phone, far scene
 LENS_DISTANCE_M = 0.14            # approximate, along the phone's long side
-NEAREST_M = 0.7                   # nearest subject the search allows for
+NEAREST_M = 0.4                   # nearest subject the search allows for
 GRID_HEIGHT = 384                 # photo rows used for matching
 
 
@@ -55,9 +57,12 @@ def _smooth(a, sigma):
 
 
 def _edges(a, sigma):
+    """Edge strength, and edge direction as a doubled angle (a dark-to-light edge equals light-to-dark)."""
     gy, gx = np.gradient(_smooth(a, sigma))
-    g = np.hypot(gx, gy)
-    return np.sqrt(np.minimum(g, np.percentile(g, 98)))
+    g = np.hypot(gx, gy) + 1e-9
+    w = np.sqrt(np.minimum(g, np.percentile(g, 98)))
+    c, s = gx / g, gy / g
+    return w, w * (c * c - s * s), w * 2 * c * s
 
 
 def _fast_length(n):
@@ -83,31 +88,35 @@ def _warp(a, scale, clockwise, size):
 
 
 def fit(meta, celsius, photo):
-    """Returns dict(clockwise, dx, dy, peak, margin, quality). Offsets are in photo pixels.
+    """Returns dict(clockwise, dx, dy, score, direction, margin, quality). Offsets are in photo pixels.
 
-    quality: "good", "best-fit" (weak but clearly better than any other position, typically a scene
-    with objects at several distances) or "none" (do not use).
+    quality: "good", "best-fit" (weaker match, typically a near subject or objects at several
+    distances: check it by eye) or "none" (do not use).
     """
     width, height = photo.size
     shrink = height / GRID_HEIGHT
     grey = np.asarray(photo.convert("L").resize((round(width / shrink), GRID_HEIGHT), Image.Resampling.BOX), dtype=np.float64)
-    target = _edges(grey, 1.5)
-    source = _edges(np.asarray(celsius, dtype=np.float64), 1.1)
+    strength, along, across = _edges(grey, 1.5)
+    target = (strength - strength.mean(), along, across)
+    matrix = np.asarray(celsius, dtype=np.float64)
+    matrix = matrix - matrix.mean()
     scale = photo_scale(meta, height) / shrink
     angle0, dx0, dy0 = nominal_pose(meta, width, height)
 
     size = int(math.ceil(math.hypot(192, 256) * scale)) + 2
     # The photo sits at the origin; negative template positions wrap around into the zero padding.
-    shape = tuple(_fast_length(n + size) for n in target.shape)
-    inside = np.zeros(shape, np.float32)
-    padded = np.zeros(shape, np.float32)
-    padded[:GRID_HEIGHT, :target.shape[1]] = target - target.mean()
-    inside[:GRID_HEIGHT, :target.shape[1]] = 1
-    f_img, f_sq, f_in = (np.fft.rfft2(x) for x in (padded, padded ** 2, inside))
+    shape = tuple(_fast_length(n + size) for n in grey.shape)
+
+    def spectrum(a):
+        return np.fft.rfft2(a, shape)
+
+    f_in = spectrum(np.ones(grey.shape))
+    f_img = [spectrum(t) for t in target]
+    f_sq = [spectrum(t * t) for t in target]
 
     focal = scale * 96 / math.tan(math.radians(THERMAL_SHORT_FOV / 2))
     reach = focal * LENS_DISTANCE_M / NEAREST_M
-    slack = 45 / shrink * 2       # seating tolerance, +-90 px in a 2016 px photo
+    slack = 90 / shrink           # seating tolerance, +-90 px in a 2016 px photo
     toward = -1 if meta.get("capture", {}).get("orientation") == "upsideDown" else 1
     y_range = sorted((dy0 / shrink - toward * slack, dy0 / shrink + toward * (reach + slack)))
     x_range = (dx0 / shrink - slack, dx0 / shrink + slack)
@@ -115,48 +124,50 @@ def fit(meta, celsius, photo):
     xs = np.arange(math.ceil(x_range[0]), math.floor(x_range[1]) + 1)
     # Offset (x, y) from the photo centre -> top-left corner of the template in the photo.
     top = np.round(GRID_HEIGHT / 2 + ys - size / 2).astype(int) % shape[0]
-    left = np.round(target.shape[1] / 2 + xs - size / 2).astype(int) % shape[1]
+    left = np.round(grey.shape[1] / 2 + xs - size / 2).astype(int) % shape[1]
 
-    def score_map(angle):
-        mask = (_warp(np.ones_like(source), scale, angle, size) > 0.99).astype(np.float32)
-        template = _warp(source, scale, angle, size)
-        template = ((template - template[mask > 0].mean()) * mask).astype(np.float32)
-        f_mask, f_tpl, f_tpl2 = (np.conj(np.fft.rfft2(x, shape)) for x in (mask, template, template ** 2))
+    def score_maps(angle):
+        t = _edges(_warp(matrix, scale, angle, size), 1.1 * scale)
+        # Keep clear of the border of the warped matrix, it would count as an edge.
+        mask = (_smooth((_warp(np.ones_like(matrix), scale, angle, size) > 0.99).astype(float), 2) > 0.97).astype(float)
 
-        def corr(a, b):
-            return np.fft.irfft2(a * b, shape)[np.ix_(top, left)]
+        def corr(f, template):
+            return np.fft.irfft2(f * np.conj(spectrum(template)), shape)[np.ix_(top, left)]
 
-        n = np.maximum(corr(f_in, f_mask), 1)
-        s_i, s_t = corr(f_img, f_mask), corr(f_in, f_tpl)
-        cov = corr(f_img, f_tpl) - s_i * s_t / n
-        var = (corr(f_sq, f_mask) - s_i ** 2 / n) * (corr(f_in, f_tpl2) - s_t ** 2 / n)
-        return cov / np.sqrt(np.maximum(var, 1e-9))
+        n = np.maximum(corr(f_in, mask), 1)
+        st = (t[0] - t[0][mask > 0].mean()) * mask
+        s_i, s_t = corr(f_img[0], mask), corr(f_in, st)
+        var = (corr(f_sq[0], mask) - s_i ** 2 / n) * (corr(f_in, st ** 2) - s_t ** 2 / n)
+        by_strength = (corr(f_img[0], st) - s_i * s_t / n) / np.sqrt(np.maximum(var, 1e-9))
+        u, v = t[1] * mask, t[2] * mask
+        var = (corr(f_sq[1], mask) + corr(f_sq[2], mask)) * corr(f_in, u ** 2 + v ** 2)
+        by_direction = (corr(f_img[1], u) + corr(f_img[2], v)) / np.sqrt(np.maximum(var, 1e-9))
+        return (by_strength + by_direction) / 2, by_direction
 
-    scored = {float(a): score_map(a) for a in angle0 + np.arange(-4, 4.1, 1.0)}
-    best = max(scored, key=lambda a: scored[a].max())
+    scored = {float(a): score_maps(a) for a in angle0 + np.arange(-4, 4.1, 1.0)}
+    best = max(scored, key=lambda a: scored[a][0].max())
     for a in (best - 0.5, best + 0.5):
-        scored[a] = score_map(a)
+        scored[a] = score_maps(a)
     angles = sorted(scored)
-    maps = np.array([scored[a] for a in angles])
+    maps = np.array([scored[a][0] for a in angles])
     k, iy, ix = np.unravel_index(np.argmax(maps), maps.shape)
-    peak = float(maps[k, iy, ix])
+    score = float(maps[k, iy, ix])
+    direction = float(scored[angles[k]][1][iy, ix])
     far = (np.abs(ys - ys[iy])[:, None] > 11) | (np.abs(xs - xs[ix])[None, :] > 11)
-    runner_up = float(np.max(np.where(far[None], maps, -1)))
+    margin = score - float(np.max(np.where(far[None], maps, -1)))
     at_border = iy in (0, len(ys) - 1) or ix in (0, len(xs) - 1) or k in (0, len(angles) - 1)
-    margin = peak - runner_up
-    if not at_border and peak >= GOOD[0] and margin >= GOOD[1]:
-        quality = "good"
-    elif not at_border and peak >= BEST_FIT[0] and margin >= BEST_FIT[1]:
-        quality = "best-fit"
-    else:
-        quality = "none"
+    quality = "none"
+    if not at_border and direction >= BEST_FIT:
+        quality = "good" if direction >= GOOD[0] and margin >= GOOD[1] else "best-fit"
     return {"clockwise": float(angles[k]), "dx": float(xs[ix] * shrink), "dy": float(ys[iy] * shrink),
-            "peak": peak, "margin": margin, "at_border": bool(at_border), "quality": quality}
+            "score": score, "direction": direction, "margin": margin, "at_border": bool(at_border),
+            "quality": quality}
 
 
-# Acceptance limits, set from real pairs versus deliberately mismatched pairs (see SKILL.md).
-GOOD = (0.30, 0.05)       # peak correlation, margin over the next-best position
-BEST_FIT = (0.20, 0.03)
+# Acceptance limits for the direction score, set from real pairs (0.2-0.4) versus deliberately
+# mismatched pairs (at most 0.12), see SKILL.md.
+GOOD = (0.30, 0.05)       # direction score, margin over the next-best position
+BEST_FIT = 0.18
 
 
 def main() -> None:
@@ -165,7 +176,7 @@ def main() -> None:
     nominal = nominal_pose(meta, *photo.size)
     got = fit(meta, rows, photo)
     print(f"fitted: {got['clockwise']:+.1f} deg clockwise, centre {got['dx']:+.0f},{got['dy']:+.0f} px "
-          f"(nominal {nominal[0]:+.1f}, {nominal[1]:+.0f},{nominal[2]:+.0f}); peak {got['peak']:.2f}, "
+          f"(nominal {nominal[0]:+.1f}, {nominal[1]:+.0f},{nominal[2]:+.0f}); direction {got['direction']:.2f}, "
           f"margin {got['margin']:.2f}, at border {got['at_border']} -> {got['quality']}")
 
 

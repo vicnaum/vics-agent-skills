@@ -37,7 +37,7 @@ def main() -> None:
     how = "typical rotation and offset (not fitted to this photo)"
     if "--nominal" not in sys.argv:
         got = fit(meta, rows, photo)
-        quality = f"peak {got['peak']:.2f}, margin {got['margin']:.2f}"
+        quality = f"direction {got['direction']:.2f}, margin {got['margin']:.2f}"
         if got["quality"] != "none" or "--force" in sys.argv:
             clockwise, ox, oy = got["clockwise"], got["dx"], got["dy"]
             how = {"good": "fitted to this photo",
