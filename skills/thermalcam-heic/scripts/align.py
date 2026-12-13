@@ -1,7 +1,7 @@
 """Find how the thermal matrix sits in the iPhone camera photo, from the two images themselves.
 
 The scale is known (the thermal FOV is a property of the lens). Rotation and offset change with how
-the camera sits in the port and, for near subjects, with distance (the lenses are ~14 cm apart), so
+the camera sits in the port and, for near subjects, with distance (the lenses are 17.5 cm apart), so
 they are searched by matching edges around the nominal values. Both the strength and the direction of
 the edges are compared: strength alone also fits when the picture slides along a long line, and wrong
 photos can reach the same strength score as right ones. Direction tells them apart.
@@ -20,7 +20,10 @@ from thermalcam_read import read
 THERMAL_SHORT_FOV = 41.7          # degrees, measured (+-0.5)
 NOMINAL_CLOCKWISE = 2.5           # degrees, one seating of the camera
 NOMINAL_OFFSET = (5 / 1512, -53 / 2016)  # matrix centre from photo centre, upright phone, far scene
-LENS_DISTANCE_M = 0.14            # approximate, along the phone's long side
+# Thermal lens relative to the 1x lens, measured on a photo of the assembled phone (iPhone 16 Pro Max
+# with the USB-C adapter) against Apple's dimensional drawing; about +-2 mm, upright phone.
+LENS_BELOW_M = 0.174
+LENS_LEFT_M = 0.021               # left as the photographer sees it
 NEAREST_M = 0.4                   # nearest subject the search allows for
 GRID_HEIGHT = 384                 # photo rows used for matching
 
@@ -115,13 +118,17 @@ def fit(meta, celsius, photo):
     f_sq = [spectrum(t * t) for t in target]
 
     focal = scale * 96 / math.tan(math.radians(THERMAL_SHORT_FOV / 2))
-    reach = focal * LENS_DISTANCE_M / NEAREST_M
+    reach = focal * LENS_BELOW_M / NEAREST_M
     slack = 90 / shrink           # seating tolerance, +-90 px in a 2016 px photo
     toward = -1 if meta.get("capture", {}).get("orientation") == "upsideDown" else 1
     y_range = sorted((dy0 / shrink - toward * slack, dy0 / shrink + toward * (reach + slack)))
-    x_range = (dx0 / shrink - slack, dx0 / shrink + slack)
+    # Near subjects shift along the line between the lenses, so sideways follows from down.
+    lean = -LENS_LEFT_M / LENS_BELOW_M
+    ends = (0, lean * toward * reach)
+    x_range = (dx0 / shrink + min(ends) - slack, dx0 / shrink + max(ends) + slack)
     ys = np.arange(math.ceil(y_range[0]), math.floor(y_range[1]) + 1)
     xs = np.arange(math.ceil(x_range[0]), math.floor(x_range[1]) + 1)
+    off_line = np.abs(xs[None, :] - dx0 / shrink - lean * (ys[:, None] - dy0 / shrink)) > slack
     # Offset (x, y) from the photo centre -> top-left corner of the template in the photo.
     top = np.round(GRID_HEIGHT / 2 + ys - size / 2).astype(int) % shape[0]
     left = np.round(grey.shape[1] / 2 + xs - size / 2).astype(int) % shape[1]
@@ -142,7 +149,7 @@ def fit(meta, celsius, photo):
         u, v = t[1] * mask, t[2] * mask
         var = (corr(f_sq[1], mask) + corr(f_sq[2], mask)) * corr(f_in, u ** 2 + v ** 2)
         by_direction = (corr(f_img[1], u) + corr(f_img[2], v)) / np.sqrt(np.maximum(var, 1e-9))
-        return (by_strength + by_direction) / 2, by_direction
+        return np.where(off_line, -1, (by_strength + by_direction) / 2), by_direction
 
     scored = {float(a): score_maps(a) for a in angle0 + np.arange(-4, 4.1, 1.0)}
     best = max(scored, key=lambda a: scored[a][0].max())
@@ -155,13 +162,16 @@ def fit(meta, celsius, photo):
     direction = float(scored[angles[k]][1][iy, ix])
     far = (np.abs(ys - ys[iy])[:, None] > 11) | (np.abs(xs - xs[ix])[None, :] > 11)
     margin = score - float(np.max(np.where(far[None], maps, -1)))
-    at_border = iy in (0, len(ys) - 1) or ix in (0, len(xs) - 1) or k in (0, len(angles) - 1)
+    at_border = (iy in (0, len(ys) - 1) or ix in (0, len(xs) - 1) or k in (0, len(angles) - 1)
+                 or off_line[iy, ix - 1] or off_line[iy, ix + 1])
+    nearer = toward * (ys[iy] * shrink - dy0)      # shift beyond the far-scene position, photo pixels
+    distance = focal * shrink * LENS_BELOW_M / nearer if nearer > 60 else None
     quality = "none"
     if not at_border and direction >= BEST_FIT:
         quality = "good" if direction >= GOOD[0] and margin >= GOOD[1] else "best-fit"
     return {"clockwise": float(angles[k]), "dx": float(xs[ix] * shrink), "dy": float(ys[iy] * shrink),
             "score": score, "direction": direction, "margin": margin, "at_border": bool(at_border),
-            "quality": quality}
+            "quality": quality, "distance_m": distance}
 
 
 # Acceptance limits for the direction score, set from real pairs (0.2-0.4) versus deliberately
@@ -177,7 +187,8 @@ def main() -> None:
     got = fit(meta, rows, photo)
     print(f"fitted: {got['clockwise']:+.1f} deg clockwise, centre {got['dx']:+.0f},{got['dy']:+.0f} px "
           f"(nominal {nominal[0]:+.1f}, {nominal[1]:+.0f},{nominal[2]:+.0f}); direction {got['direction']:.2f}, "
-          f"margin {got['margin']:.2f}, at border {got['at_border']} -> {got['quality']}")
+          f"margin {got['margin']:.2f}, at border {got['at_border']} -> {got['quality']}"
+          + (f"; subject roughly {got['distance_m']:.1f} m away" if got['distance_m'] and got['quality'] != 'none' else ""))
 
 
 if __name__ == "__main__":
