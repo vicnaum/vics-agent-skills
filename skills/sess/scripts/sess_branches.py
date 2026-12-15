@@ -269,11 +269,13 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
 
     Creation order breaks native sibling ties. Once a split has been observed, remember
     it even after the original is removed. If ancestry corrects a stale parent marker,
-    apply the continuation rule to the actual parent. Explicit strip/rewind edges always continue.
+    apply the continuation rule to the actual parent. Explicit strip/rewind edges continue, unless the user made
+    the copy for another task (a recorded split).
     """
     live, tracked, splits = set(live), set(tracked), set(splits)
     parents = {sid: f["parent"] for sid, f in facts.items() if f.get("parent")}
-    explicit = {sid for sid, f in facts.items() if f.get("continuation")}
+    # A copy the user made for another task stays its own session, even when a strip made it.
+    explicit = {sid for sid, f in facts.items() if f.get("continuation")} - splits
     for sid, parent in (links or {}).items():
         if sid != parent and parents.get(sid, parent) == parent:
             parents[sid] = parent

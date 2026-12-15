@@ -746,7 +746,8 @@ def cmd_migrate_persisted(args):
 
 def cmd_fork(args):
     """Fork a session without applying any other operation."""
-    cli_fork(args.session, custom_title=args.fork_title, operation=args.operation)
+    dst = cli_fork(args.session, custom_title=args.fork_title, operation=args.operation)
+    return {"fork": dst.stem, "fork_path": str(dst)}
 
 
 def cmd_compact_range(args):
@@ -1167,7 +1168,7 @@ def main():
     p_current.set_defaults(func=cmd_current)
 
     for command in (p_strip_all, p_compact_range, p_persist_range, p_reset_usage, p_apply, p_verify, p_chain,
-                    p_size_map, p_distill):
+                    p_size_map, p_distill, p_fork):
         command.add_argument("--json", dest="json_output", action="store_true", help="Print one JSON result")
 
     args = parser.parse_args()

@@ -219,6 +219,18 @@ class StateStore:
             bid = self._key(data, key)
             data["branches"].setdefault(bid, {})["kept"] = bool(kept)
 
+    def mark_fork(self, sid, source, name):
+        """A copy made for another task: its own session, not the next part of the source."""
+        with self._edit() as data:
+            origin = self._view(data, (), (source, sid)).id_of(source)
+            data["splits"] = sorted(set(data["splits"]) | {sid})
+            data["links"].pop(sid, None)
+            rec = data["branches"].setdefault(sid, {})
+            rec.update(forked_from=origin, state="active", since=time.time())
+            if name:
+                rec.update(name=name, name_by="user")
+            return sid
+
     def link_continuation(self, source, target):
         """Record the session started by a resume before its transcript exists."""
         if source == target:
