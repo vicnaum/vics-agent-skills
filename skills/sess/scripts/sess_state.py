@@ -261,6 +261,24 @@ class StateStore:
             else:
                 rec["role"] = role
 
+    def set_parent(self, key, parent):
+        """The user's choice of lead for a session (shown nested under it as a worker); None removes it.
+        Stored as branch ids, so it survives strips and forks of either side."""
+        with self._edit() as data:
+            bid = self._key(data, key)
+            rec = data["branches"].setdefault(bid, {})
+            if parent is None:
+                rec.pop("parent", None)
+            else:
+                pid = self._key(data, parent)
+                seen, cur = set(), pid
+                while cur and cur not in seen:
+                    if cur == bid:
+                        raise ValueError("that would make the session a worker of its own worker")
+                    seen.add(cur)
+                    cur = data["branches"].get(cur, {}).get("parent")
+                rec["parent"] = pid
+
     def set_project_archived(self, cwd, archived):
         self.set_project_flags(cwd, archived=bool(archived))
 
