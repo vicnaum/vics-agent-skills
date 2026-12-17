@@ -38,6 +38,8 @@ def _prompt(record):
     if text.startswith("<persisted-range"):
         return "[offloaded epoch]", False
     origin = (record.get("origin") or {}).get("kind")
+    if origin == "plugin" and record["origin"].get("asUser") is True and record["origin"].get("name") in ("sess", "simmer"):
+        origin = "human"        # the user's own words, sent through the sess app's mod
     keepalive = "[agent-chat keepalive]" in text and (
         origin == "peer" or record.get("turnOrigin") == "peer" or text.startswith("[agent-chat keepalive]"))
     if (record.get("isMeta") or origin == "task-notification" or keepalive
