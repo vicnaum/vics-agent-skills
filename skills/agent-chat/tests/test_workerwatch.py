@@ -467,6 +467,25 @@ class WorkerWatchTest(unittest.TestCase):
         self.mail(-100)
         self.assert_retirement_blocked()
 
+    def test_reaper_respects_transfer_and_current_holder_start(self):
+        self.make_retireable_claude()
+        self.spawn.update(role="session", explicit=True)
+        self.put(self.base / "spawns/child.json", self.spawn)
+        b = self.claude.parent / "b"
+        b.mkdir()
+        (b / "projects").symlink_to(self.claude / "projects")
+        self.put(self.claude / "sess/settings.json", {"claude_profile_b": str(b)})
+        marker = self.claude / "sess/claude-transfers/child"
+        self.put(marker, {"target": "b"})
+        with patch.object(watch.keepalive, "live_sessions", side_effect=lambda home: self.records if home == b else []), \
+                patch.object(watch, "stop_claude_job") as stop:
+            watch.run(self.base, self.claude, now=self.now)
+            stop.assert_not_called()
+            marker.unlink()
+            self.records[-1]["_proc_start"] = self.now - 5
+            watch.run(self.base, self.claude, now=self.now)
+            stop.assert_not_called()
+
     def test_cold_non_worker_background_session_is_hibernated_without_parent_notice(self):
         self.make_retireable_claude()
         self.spawn.update(role='session', explicit=True)

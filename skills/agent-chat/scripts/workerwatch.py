@@ -719,7 +719,7 @@ class Watchdog:
         else:
             try:
                 facts = keepalive.scan_transcript(live.path, live.proc_start)
-                request = max(facts.get("req_sent") or 0, restart_since)
+                request = max(facts.get("req_sent") or 0, restart_since, live.proc_start or 0)
                 idle_seconds = max(0, self.now - request) if request else 0
                 turn_ended = bool(live.path and keepalive.turn_ended(live.path))
                 background = bool(facts.get("in_flight") or facts.get("pending_tasks"))
@@ -741,6 +741,8 @@ class Watchdog:
             attached_viewer=(reg.get("cli") != "codex" and bool(live.job_id)
                              and attached_viewer(live.job_id)),
             target_ready=target_ready)
+        if reg.get("cli") != "codex" and (self.sess_dir / "claude-transfers" / reg["session_id"]).exists():
+            blocker = "account transfer pending"
         return blocker, live, idle_seconds
 
     def retirement_facts(self, reg, parent, parent_live, born, tracked):
