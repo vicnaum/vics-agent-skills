@@ -63,6 +63,14 @@ class TestForkBasics(unittest.TestCase):
             if sib != self.session_path:
                 sib.unlink()
 
+    def test_fork_drops_source_account_meters(self):
+        from lib.fork import fork_session
+        with self.session_path.open("a") as out:
+            for row in [dict(type="rate_limit_event"), dict(type="system", subtype="rate_limit_event")]:
+                print(json.dumps(row), file=out)
+        fork = fork_session(self.session_path)
+        self.assertNotIn("rate_limit_event", fork.read_text())
+
     def test_compact_refuses_an_unrelated_session_filename(self):
         from lib.compact import compact_before
         output = self.session_path.with_name("22222222-2222-4222-8222-222222222222.jsonl")

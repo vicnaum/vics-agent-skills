@@ -42,7 +42,7 @@ DEFAULT_SUFFIX = "Stripped"
 #   api-request*    — the journal of requests the original sent (a fork
 #                     starts its own; resume rebuilds from the chain anyway)
 SESSION_BOUND_TYPES = frozenset({
-    "bridge-session", "continued-in", "cost-state",
+    "bridge-session", "continued-in", "cost-state", "rate_limit_event",
     "api-request", "api-request-blob", "api-request-shape",
 })
 
@@ -213,7 +213,7 @@ def fork_session(session_path, *,
 
     forked: list[dict] = []
     for env in envelopes:
-        if env.get("type") in SESSION_BOUND_TYPES:
+        if env.get("type") in SESSION_BOUND_TYPES or env.get("subtype") == "rate_limit_event":
             continue
         # Pass through meta-only entries that aren't part of the conversation
         # chain unchanged in shape — but rewrite their sessionId so the entire
