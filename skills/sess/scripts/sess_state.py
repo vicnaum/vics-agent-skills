@@ -63,6 +63,7 @@ class StateStore:
         self.claude_roots = claude_roots
         self.dir = Path(directory)
         self.path = self.dir / "state.json"
+        self._checked_account_forks = False
 
     def revision(self):
         try:
@@ -166,6 +167,57 @@ class StateStore:
             raise ValueError("invalid sess state structure")
         return None
 
+    def _restore_account_forks(self, data, facts):
+        """Older Continue launches split the stripped transcript as if it were a new task.
+        Only a verified move to that exact copy can undo such a split. History can
+        contain earlier moves and later same-id switches, so check the direct edge.
+        """
+        branches = data["branches"]
+        copies = [sid for sid in data["splits"] if branches.get(sid, {}).get("forked_from")]
+        if not copies:
+            return
+        try:
+            launches = _read(self.dir / "launched.json")
+        except (ValueError, OSError):
+            return
+        for sid in copies:
+            fact = facts.get(sid, {})
+            source = fact.get("parent")
+            if not source or not fact.get("continuation"):
+                continue
+            history = launches.get(sid, {}).get("account_history", [])
+            move = next((m for m in reversed(history) if m.get("mode") != "asis"), None)
+            if move and move.get("sid") == source:
+                self._join_account_copy(data, source, sid, move.get("title"))
+
+    @staticmethod
+    def _join_account_copy(data, source, target, title):
+        data["links"][target] = source
+        if target not in data["splits"]:
+            return
+        data["splits"].remove(target)
+        branches = data["branches"]
+        copy = branches.pop(target, {})
+        origin = copy.get("forked_from")
+        if not origin:
+            return
+        original = branches.setdefault(origin, {})
+        # Keep the original preferences, except for explicit edits on the copy.
+        if copy.get("name") and copy["name"] != title:
+            original.update(name=copy["name"], name_by=copy.get("name_by"))
+        if copy.get("kept"):
+            original["kept"] = True
+        for field in ("parent", "role"):
+            if field in copy:
+                original[field] = copy[field]
+        for key, rec in branches.items():
+            for field in ("parent", "forked_from"):
+                if rec.get(field) == target:
+                    if key == origin:
+                        rec.pop(field)
+                    else:
+                        rec[field] = origin
+
     def _view(self, data, live=(), candidates=(), paths=()):
         facts = self._ready(data, live, candidates, paths)
         tracked = set(data["branches"])
@@ -174,6 +226,9 @@ class StateStore:
         tracked.update(data["links"].values())
         if facts is None:
             facts = self._facts(tracked | set(candidates) | set(live), paths)
+        if not self._checked_account_forks:
+            self._restore_account_forks(data, facts)
+            self._checked_account_forks = True
         ids, roots, splits, abandoned = branch_ids(facts, live, tracked, data["splits"], data["links"])
         if splits:
             data["splits"] = sorted(set(data["splits"]) | splits)
@@ -238,13 +293,22 @@ class StateStore:
                 rec.update(name=name, name_by="user")
             return sid
 
-    def link_continuation(self, source, target):
+    def stage_account_copy(self, sid):
+        """Keep a failed or uncertain launch separate until verification."""
+        with self._edit() as data:
+            self._ready(data)
+            data["splits"] = sorted(set(data["splits"]) | {sid})
+
+    def link_continuation(self, source, target, *, account_move=None):
         """Record the session started by a resume before its transcript exists."""
         if source == target:
             return
         with self._edit() as data:
             self._ready(data, candidates=(source, target))
-            data["links"].setdefault(target, source)
+            if account_move:
+                self._join_account_copy(data, source, target, account_move.get("title"))
+            else:
+                data["links"].setdefault(target, source)
 
     def seed_kept(self, keys):
         with self._edit() as data:
