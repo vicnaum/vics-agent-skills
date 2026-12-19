@@ -908,6 +908,14 @@ cc_b_root_ok() {
 
 cc_b_ready() {
   cc_b_root_ok || return 1
+  if [ -f "$CC_B_HOME/settings.json" ]; then
+    $JQ -e '((has("apiKeyHelper") or has("awsAuthRefresh") or has("awsCredentialExport") or has("gcpAuthRefresh")) | not)
+      and ((.env // {}) | keys | all(test("^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_PLUGIN_|CLAUDE_CONFIG_DIR$)") | not))' \
+      "$CC_B_HOME/settings.json" >/dev/null 2>&1 || {
+      echo "Remove provider, credential or plugin directory overrides from Claude B settings.json." >&2
+      return 1
+    }
+  fi
   $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$CC_B_HOME")" >/dev/null 2>&1
 }
 

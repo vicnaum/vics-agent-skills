@@ -63,6 +63,13 @@ class TestForkBasics(unittest.TestCase):
             if sib != self.session_path:
                 sib.unlink()
 
+    def test_compact_refuses_an_unrelated_session_filename(self):
+        from lib.compact import compact_before
+        output = self.session_path.with_name("22222222-2222-4222-8222-222222222222.jsonl")
+        with self.assertRaisesRegex(ValueError, "Omit --output"):
+            compact_before(self.session_path, 1, output_path=output)
+        self.assertFalse(output.exists())
+
     def test_live_b_before_web_discovery(self):
         import os
         import subprocess

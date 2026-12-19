@@ -2,6 +2,7 @@
 portion into a summary and keep the later portion intact with fresh UUIDs."""
 
 import json
+import re
 import uuid
 import copy
 from datetime import datetime, timezone
@@ -140,6 +141,8 @@ def compact_before(session_path, before_pos, dry_run=False, no_backup=False,
         output_path = session_path.parent / f"{new_session_id}.jsonl"
     else:
         output_path = Path(output_path).expanduser()
+        if re.fullmatch(r"[a-f0-9-]{36}\.jsonl", output_path.name) and output_path.stem != new_session_id:
+            raise ValueError("Omit --output for a new session ID or use a non-session filename for export")
 
     # Base timestamp
     base_ts = datetime.now(timezone.utc).isoformat()

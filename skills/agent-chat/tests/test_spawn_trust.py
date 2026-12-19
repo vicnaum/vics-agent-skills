@@ -117,6 +117,14 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
         self.assertIs(config["remoteControlAtStartup"], False)
         self.assertTrue(config["projects"][self.phys()]["hasTrustDialogAccepted"])
 
+    def test_refuses_stale_a_provider_settings(self):
+        (self.b / "settings.json").write_text('{"env":{"ANTHROPIC_API_KEY":"old"}}')
+        result = self.shell('cc_b_ready')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Remove provider", result.stderr)
+        (self.b / "settings.json").write_text('{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}}')
+        self.assertEqual(self.shell("cc_b_ready").returncode, 0)
+
     def test_rejects_remote_control_options_before_launch(self):
         for command in ("claude --remote-control", "claude remote-control", "claude --resume fixture"):
             with self.subTest(command=command):
