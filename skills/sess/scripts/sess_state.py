@@ -59,7 +59,8 @@ class StateView:
 
 
 class StateStore:
-    def __init__(self, directory=SESS_DIR):
+    def __init__(self, directory=SESS_DIR, *, claude_roots=None):
+        self.claude_roots = claude_roots
         self.dir = Path(directory)
         self.path = self.dir / "state.json"
 
@@ -85,6 +86,12 @@ class StateStore:
         if path.exists() and not backup.exists():
             _write(backup, path.read_bytes())
 
+    def _facts(self, sids, paths):
+        if self.claude_roots is None:
+            return transcript_facts(sids, paths)
+        home, *extra = self.claude_roots()
+        return transcript_facts(sids, paths, claude_home=home, extra_homes=extra)
+
     def _migrate(self, data, live, candidates, paths):
         old_paths = [self.dir / f for f in ("kept.json", "names.json", "relations.json")]
         kept, names, roles = map(_read, old_paths)
@@ -97,7 +104,7 @@ class StateStore:
         web_keys = (set(kept.get("kept", {})) | set(kept.get("done", {})) |
                     set(names.get("sessions", {})) | set(roles))
         tracked = {_member(k) for k in web_keys} | set(lineages) | set(links)
-        facts = transcript_facts(tracked | set(candidates) | set(live), paths)
+        facts = self._facts(tracked | set(candidates) | set(live), paths)
         ids, _, splits, _ = branch_ids(facts, live, tracked, links=links)
 
         def branch(key):
@@ -166,7 +173,7 @@ class StateStore:
         tracked.update(data["links"])
         tracked.update(data["links"].values())
         if facts is None:
-            facts = transcript_facts(tracked | set(candidates) | set(live), paths)
+            facts = self._facts(tracked | set(candidates) | set(live), paths)
         ids, roots, splits, abandoned = branch_ids(facts, live, tracked, data["splits"], data["links"])
         if splits:
             data["splits"] = sorted(set(data["splits"]) | splits)

@@ -44,6 +44,14 @@ agent-chat spawn <name> --bg [--worker] [--dir <path>] --cmd codex --prompt "tas
 
 The web app uses `scripts/sess_api.py` (API version 1) for the skills integration. Stripping and verification run through the stripper CLI's JSON output.
 
+## Claude accounts
+
+New Claude sessions use A by default. Choose B in New when Victor requests it, or when A's weekly
+usage is near its limit and B has room. Check both meters at the bottom of the sidebar. For a worker,
+pass `--account b` to `agent-chat spawn --worker --bg`. The B badge identifies the session's account.
+Worker placement follows the lead that started it. Resume or attach an existing session on its own
+account. B uses its separate Claude config directory with Remote Control off.
+
 ## States per branch
 - **active**: the default. The user will be back soon. The keepalive treats it normally.
 - **parked**: distilled, stripped into a fork, process stopped. Nothing runs and no tokens are spent. Resume the fork later.

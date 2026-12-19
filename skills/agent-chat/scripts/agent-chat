@@ -59,7 +59,7 @@
 #   agent-chat key <name> <key...>          send keys/shortcuts: escape (stop current work), enter,
 #                                           ctrl-c, tab, shift-tab, up/down/left/right, ctrl-b/o/r/t/v...
 #                                           e.g. remote slash command: type <n> "/compact" + key <n> enter
-#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
+#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account a|b]
 #                                           launch a NEW agent: new iTerm window, --tab = tab in your window,
 #                                           --pane = split next to you, --below = split under you,
 #                                           --of <agent|pane-id> = split that pane instead of yours
@@ -876,7 +876,112 @@ is_shell_pid() {
 # never inherits a session. A background session has no pane at all: its
 # worker runs on a daemon-owned pty, and attached terminals run `claude attach`.
 
-CC_HOME="$HOME/.claude"
+CC_HOME="${SESS_CLAUDE_HOME:-$HOME/.claude}"
+CC_HOME="${CC_HOME/#\~/$HOME}"
+SESS_STATE="${SESS_DIR:-$CC_HOME/sess}"
+SESS_STATE="${SESS_STATE/#\~/$HOME}"
+CC_B_HOME=$($JQ -r '.claude_profile_b | strings' "$SESS_STATE/settings.json" 2>/dev/null) || CC_B_HOME=""
+CC_B_HOME="${CC_B_HOME/#\~/$HOME}"
+case "$CC_B_HOME" in /*) ;; *) CC_B_HOME="";; esac
+
+cc_global_config() {
+  if [ -f "$1/.config.json" ]; then printf '%s\n' "$1/.config.json"
+  else printf '%s\n' "$1/.claude.json"; fi
+}
+
+cc_b_root_ok() {
+  [ -n "$CC_B_HOME" ] && [ -d "$CC_B_HOME" ] || return 1
+  local root a part
+  root=$(cd "$CC_B_HOME" && pwd -P) || return 1
+  a=$(cd "$CC_HOME" && pwd -P 2>/dev/null) || a="$CC_HOME"
+  [ "$root" = "$CC_B_HOME" ] || return 1
+  case "$root/" in "$a/"*) return 1;; esac
+  case "$a/" in "$root/"*) return 1;; esac
+  for part in projects sessions jobs daemon history.jsonl .claude.json .config.json settings.json; do
+    [ ! -L "$root/$part" ] || return 1
+  done
+  return 0
+}
+
+cc_b_ready() {
+  cc_b_root_ok || return 1
+  $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$CC_B_HOME")" >/dev/null 2>&1
+}
+
+cc_b_root_ok || CC_B_HOME=""
+
+cc_job_home() {
+  local job="$1" sid="${2:-}" root found=""
+  [[ "$job" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  for root in "$CC_HOME" "$CC_B_HOME"; do
+    [ -n "$root" ] && [ -f "$root/jobs/$job/state.json" ] || continue
+    [ -z "$sid" ] || $JQ -e --arg sid "$sid" '.sessionId == $sid' "$root/jobs/$job/state.json" >/dev/null 2>&1 || continue
+    [ -z "$found" ] || return 1
+    found="$root"
+  done
+  [ -n "$found" ] && printf '%s\n' "$found"
+}
+
+cc_launch_prefix() {
+  if [ "$1" = "$CC_B_HOME" ] && [ -n "$CC_B_HOME" ]; then
+    printf '/usr/bin/env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_BASE_URL -u ANTHROPIC_PROFILE -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY %s ' "$(sq "CLAUDE_CONFIG_DIR=$CC_B_HOME")"
+  elif [ -n "$1" ] && [ "$1" != "$HOME/.claude" ]; then
+    printf '/usr/bin/env %s ' "$(sq "CLAUDE_CONFIG_DIR=$1")"
+  else
+    printf '/usr/bin/env -u CLAUDE_CONFIG_DIR '
+  fi
+}
+
+cc_b_command() {
+  python3 - "$1" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" <<'PY_B'
+import json
+from pathlib import Path
+import shlex
+import sys
+argv = shlex.split(sys.argv[1])
+state, home, chat, executable = sys.argv[2:]
+
+if not argv or Path(argv[0]).name != "claude":
+    sys.exit("Claude B requires a direct claude command.")
+switches = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--strict-mcp-config",
+            "--safe-mode", "--no-chrome", "--no-session-persistence", "--verbose"}
+single = {"--model", "--fallback-model", "--permission-mode", "--effort", "--agent", "--agents",
+          "--system-prompt", "--system-prompt-file", "--append-system-prompt", "--append-system-prompt-file",
+          "--plugin-dir", "--setting-sources", "--settings", "--debug-file", "-n", "--name"}
+multi = {"--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+         "--tools", "--mcp-config", "--betas"}
+out = [argv[0]]
+i = 1
+while i < len(argv):
+    arg = argv[i]
+    flag, equals, _ = arg.partition("=")
+    start = i
+    i += 1
+    if flag in single and not equals:
+        if i >= len(argv) or argv[i].startswith("-"):
+            sys.exit(f"Claude B needs a value for {flag}.")
+        i += 1
+    elif flag in multi and not equals:
+        while i < len(argv) and not argv[i].startswith("-"):
+            i += 1
+    elif flag not in single | multi | switches:
+        sys.exit("Claude B worker flags must start a new local session with Remote Control off.")
+    if flag not in {"--settings", "-n", "--name"}:
+        out.extend(argv[start:i])
+try:
+    settings = json.loads((Path(state) / "hooks-settings-b.json").read_text())
+except FileNotFoundError:
+    settings = {}
+settings.setdefault("env", {}).update(AGENT_CHAT_HOME=chat, SESS_DIR=state, SESS_CLAUDE_HOME=home)
+hooks = settings.setdefault("hooks", {})
+for event in ("SessionStart", "PostToolUse", "UserPromptSubmit", "PermissionRequest", "Stop"):
+    command = shlex.join([executable, "hook", event])
+    hooks.setdefault(event, []).append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+out += ["--settings", json.dumps(settings, separators=(",", ":"))]
+print(shlex.join(out))
+PY_B
+}
+
 
 utc_epoch() { # "Thu Oct 22 04:38:03 2026" (UTC) -> unix seconds
   LC_ALL=C date -j -u -f '%a %b %d %T %Y' "$1" +%s 2>/dev/null || LC_ALL=C date -u -d "$1" +%s 2>/dev/null
@@ -885,7 +990,12 @@ utc_epoch() { # "Thu Oct 22 04:38:03 2026" (UTC) -> unix seconds
 # cc_record <pid> -> pid<US>session<US>kind<US>job<US>status<US>waitingFor<US>socket<US>cwd
 # for a LIVE record; rc 1 when there is none or the pid now belongs to another process
 cc_record() {
-  local f="$CC_HOME/sessions/$1.json" row pid sid kind job st wf sock cwd started birth
+  if [ "$#" = 1 ]; then
+    cc_record "$1" "$CC_HOME" && return 0
+    [ -n "$CC_B_HOME" ] && cc_record "$1" "$CC_B_HOME"
+    return
+  fi
+  local f="${2:-$CC_HOME}/sessions/$1.json" row pid sid kind job st wf sock cwd started birth
   [ -f "$f" ] || return 1
   row=$($JQ -r '[.pid, .sessionId, (.kind // "interactive"), .jobId, .status, .waitingFor,
                  .messagingSocketPath, .cwd, .procStart] | map(. // "" | tostring) | join("\u001f")' "$f" 2>/dev/null) || return 1
@@ -893,7 +1003,7 @@ cc_record() {
   [ "$pid" = "$1" ] && [ -n "$sid" ] && [ -n "$started" ] || return 1
   birth=$(process_token "$pid") || return 1
   [ "$birth" = "$(utc_epoch "$started")" ] || return 1
-  printf '%s\n' "$pid$US$sid$US$kind$US$job$US$st$US$wf$US$sock$US$cwd"
+  printf '%s\n' "$pid$US$sid$US$kind$US$job$US$st$US$wf$US$sock$US$cwd$US$2"
 }
 
 cc_field() { # record field-number (1 pid, 2 session, 3 kind, 4 job, 5 status, 6 waitingFor, 7 socket, 8 cwd)
@@ -902,12 +1012,15 @@ cc_field() { # record field-number (1 pid, 2 session, 3 kind, 4 job, 5 status, 6
 
 # cc_holders <session-id> -> one line per verified live holder, including duplicates.
 cc_holders() {
-  local f rec
+  local f rec root
   [ -n "${1:-}" ] || return 1
-  while IFS= read -r f; do
-    rec=$(cc_record "$(basename "$f" .json)") || continue
-    [ "$(cc_field "$rec" 2)" = "$1" ] && printf '%s\n' "$rec"
-  done < <(grep -l -F "\"$1\"" "$CC_HOME"/sessions/*.json 2>/dev/null)
+  for root in "$CC_HOME" "$CC_B_HOME"; do
+    [ -n "$root" ] || continue
+    while IFS= read -r f; do
+      rec=$(cc_record "$(basename "$f" .json)" "$root") || continue
+      [ "$(cc_field "$rec" 2)" = "$1" ] && printf '%s\n' "$rec"
+    done < <(grep -l -F "\"$1\"" "$root"/sessions/*.json 2>/dev/null)
+  done
 }
 
 # cc_holder <session-id> -> the one verified live holder; refuses ambiguity.
@@ -923,7 +1036,6 @@ cc_holder() {
 cc_self() {
   local p rec
   while IFS=$'\t' read -r p _ _; do
-    [ -f "$CC_HOME/sessions/$p.json" ] || continue
     rec=$(cc_record "$p") || continue
     [ "$(cc_field "$rec" 2)" = "$1" ] && { printf '%s\n' "$rec"; return 0; }
   done <<< "$(ancestry)"
@@ -943,14 +1055,21 @@ cc_holder_line() {
 
 cc_bin() { command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude"; }
 
-job_get() { $JQ -r --arg k "$2" '.[$k] // empty | tostring' "$CC_HOME/jobs/$1/state.json" 2>/dev/null; } # job field
+job_get() {
+  local root
+  root=${3:-$(cc_job_home "$1")} || return 1
+  [ -n "$root" ] || return 1
+  $JQ -r --arg k "$2" '.[$k] // empty | tostring' "$root/jobs/$1/state.json" 2>/dev/null
+} # job field [root]
 
 # job_flags <job> -> the job's saved launch options, shell-quoted (what Claude
 # Code itself restarts the session with)
 job_flags() {
-  local a out=""
+  local a out="" root
+  root=${2:-$(cc_job_home "$1")} || return 1
+  [ -n "$root" ] || return 1
   while IFS= read -r a; do out="$out $(shq "$a")"; done \
-    < <($JQ -r '.respawnFlags // [] | .[]' "$CC_HOME/jobs/$1/state.json" 2>/dev/null)
+    < <($JQ -r '.respawnFlags // [] | .[]' "$root/jobs/$1/state.json" 2>/dev/null)
   printf '%s' "${out# }"
 }
 
@@ -1044,7 +1163,7 @@ session_proof() {
       found=$(codex_locate "$sid") || return 1
       [ "$found" = "$tb $ta title" ] || return 1;;
     claude)
-      [ "$($JQ -r '.sessionId // empty' "$CC_HOME/sessions/$pid.json" 2>/dev/null)" = "$sid" ] || return 1;;
+      [ "$(cc_field "$(cc_record "$pid")" 2)" = "$sid" ] || return 1;;
     *) return 1;;
   esac
   born=$(process_token "$pid") || return 1
@@ -1103,12 +1222,18 @@ cc_fork_source() {
 }
 
 cc_transcript() { # sid [reported path]
-  local sid="$1" path="${2:-}" matches
-  case "$path" in
-    "$CC_HOME"/projects/*/"$sid.jsonl") [ ! -f "$path" ] || { printf '%s\n' "$path"; return; };;
-  esac
-  matches=("$CC_HOME"/projects/*/"$sid.jsonl")
-  [ "${#matches[@]}" = 1 ] && [ -f "${matches[0]}" ] && printf '%s\n' "${matches[0]}"
+  local sid="$1" path="${2:-}" root match
+  local matches=()
+  for root in "$CC_HOME" "$CC_B_HOME"; do
+    [ -n "$root" ] || continue
+    case "$path" in
+      "$root"/projects/*/"$sid.jsonl") [ ! -f "$path" ] || { printf '%s\n' "$path"; return; };;
+    esac
+    for match in "$root"/projects/*/"$sid.jsonl"; do
+      [ ! -f "$match" ] || matches+=("$match")
+    done
+  done
+  [ "${#matches[@]}" = 1 ] && printf '%s\n' "${matches[0]}"
 }
 
 cc_rewind_source() {
@@ -1149,7 +1274,7 @@ cc_rebind_fork() {
     job=$(cc_field "$rec" 4)
     if [ "$tb" != bg ] || [ "$ta" != "$job" ]; then
       [[ "$job" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-      $JQ -e --arg sid "$sid" '.sessionId == $sid' "$CC_HOME/jobs/$job/state.json" >/dev/null 2>&1 || return 1
+      cc_job_home "$job" "$sid" >/dev/null || return 1
     fi
     tb=bg; ta="$job"; src="session-file"
   else
@@ -1446,7 +1571,8 @@ APPLESCRIPT
 # only renders correctly from its start, so it is not a screen.)
 bg_screen() {
   local job="$1" sid rec st wf transcript
-  [ -f "$CC_HOME/jobs/$job/state.json" ] || { echo "agent-chat: no Claude Code job '$job'" >&2; return 1; }
+  local root
+  root=$(cc_job_home "$job") || { echo "agent-chat: no Claude Code job '$job'" >&2; return 1; }
   sid=$(job_get "$job" sessionId)
   if rec=$(cc_holder "$sid"); then
     st=$(cc_field "$rec" 5); wf=$(cc_field "$rec" 6)
@@ -1457,7 +1583,7 @@ bg_screen() {
   echo "state:  $(job_get "$job" state)$(d=$(job_get "$job" detail); [ -n "$d" ] && printf ' — %s' "$d")"
   local needs; needs=$(job_get "$job" needs); [ -n "$needs" ] && echo "needs:  $needs"
   transcript=$(job_get "$job" linkScanPath)
-  [ -f "$transcript" ] || transcript=$(ls "$CC_HOME"/projects/*/"$sid.jsonl" 2>/dev/null | head -n1)
+  [ -f "$transcript" ] || transcript=$(cc_transcript "$sid")
   if [ -f "$transcript" ]; then
     echo "last reply:"
     tail -n 400 "$transcript" | $JQ -r 'select(.type == "assistant") | .message.content[]? | select(.type == "text") | .text' 2>/dev/null \
@@ -1622,7 +1748,7 @@ cc_bg_shell_idle() {
   local term tb ta scr shells tr
   if cc_is_bg "$2"; then
     [ "$(cc_field "$2" 5)" = shell ] || return 1
-    tr=$(ls "$CC_HOME"/projects/*/"$(cc_field "$2" 2)".jsonl 2>/dev/null | head -n1)
+    tr=$(cc_transcript "$(cc_field "$2" 2)")
     [ -n "$tr" ] && [ -f "$KEEPALIVE_PY" ] || return 1
     python3 "$KEEPALIVE_PY" turn-ended "$tr" 2>/dev/null || return 1
     printf 'claude reports "shell", but its last turn has ended (background session: a background shell runs)\n'
@@ -1711,7 +1837,9 @@ job_blocked_since() {
   local job
   job=$(printf '%s' "$1" | sed -n 's/.*background job \([^ ;]*\).*/\1/p' | tail -n1)
   [ -n "$job" ] || return 0
-  $JQ -r '.updatedAt // empty | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | floor' "$CC_HOME/jobs/$job/state.json" 2>/dev/null
+  local root
+  root=$(cc_job_home "$job") || return 1
+  $JQ -r '.updatedAt // empty | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | floor' "$root/jobs/$job/state.json" 2>/dev/null
 }
 
 # agent_state <name> -> prints "STATE\tSOURCE"
@@ -1873,13 +2001,15 @@ cc_inbox() { # name [expected session id] -> the agent's live inbox socket
 }
 
 cc_inbound_accepts() { # name — will its session deliver an outside message without a dialog?
-  local mode cwd f
+  local mode cwd f rec root
   mode=$(cat "$STATUS/$1.mode" 2>/dev/null)
   # prompting sessions deliver anything that doesn't claim to bypass; a bypassing
   # one (plan mode may count as bypassing) only with an explicit accept
   case "$mode" in default|acceptEdits|auto|dontAsk) return 0;; esac
   cwd=$(reg_get "$1" cwd)
-  for f in "$cwd/.claude/settings.local.json" "$cwd/.claude/settings.json" "$HOME/.claude/settings.json"; do
+  rec=$(cc_holder "$(reg_get "$1" session_id)") || return 1
+  root=$(cc_field "$rec" 9)
+  for f in "$cwd/.claude/settings.local.json" "$cwd/.claude/settings.json" "${root:-$CC_HOME}/settings.json"; do
     [ -f "$f" ] || continue
     case "$($JQ -r '.crossSessionInbound // empty' "$f" 2>/dev/null)" in
       accept) return 0;;
@@ -2195,6 +2325,7 @@ bg_launch() {
 
 trust_claude() { # abs-dir -> ensure ~/.claude.json projects[dir].hasTrustDialogAccepted = true
   local f="$HOME/.claude.json" d="$1" tmp
+  [ -z "${2:-}" ] || f=$(cc_global_config "$2")
   [ ! -L "$f" ] || { echo "agent-chat: $f is a symlink — not pre-trusting $d" >&2; return 1; }
   if [ -e "$f" ]; then
     $JQ -e 'type == "object"' "$f" >/dev/null 2>&1 \
@@ -2248,7 +2379,7 @@ trust_dir() { # cli dir -> pre-accept that CLI's folder-trust prompt for dir (rc
   local d root rc=0
   d=$(cd "$2" 2>/dev/null && pwd -P) || return 1   # the CLI sees the physical path (getcwd)
   case "$1" in
-    claude) trust_claude "$d";;
+    claude) trust_claude "$d" "${3:-}";;
     codex)
       # Codex keys trust by the git root when the folder is inside a repo
       trust_codex_one "$d" || rc=1
@@ -2329,9 +2460,9 @@ spawn_record() {
   if [ "$n" != 1 ]; then mycli=""; mysid=""; fi
   [ -n "$mysid" ] && me=$($JQ -r --arg sid "$mysid" 'select(.session_id == $sid) | .name' "$REG"/*.json 2>/dev/null | head -n1)
   $JQ -cn --arg n "$1" --arg role "$2" --arg cli "$3" --arg dir "$4" --arg place "$5" --arg ts "$(now)" \
-        --arg by "$me" --arg bysid "$mysid" --arg bycli "$mycli" \
+        --arg account "${spawn_account:-a}" --arg by "$me" --arg bysid "$mysid" --arg bycli "$mycli" \
     '{name:$n, role:$role, explicit:($role != "auto"), cli:$cli, dir:$dir, placement:$place, at:$ts,
-      spawned_by:{name:$by, session_id:$bysid, cli:$bycli}}'
+      spawned_by:{name:$by, session_id:$bysid, cli:$bycli}} + (if $cli == "claude" then {account:$account} else {} end)'
 }
 
 publish_spawn() { # <spawn-record JSON> <actual child session-id> <actual CLI>
@@ -2365,8 +2496,8 @@ claim_spawn() {
   return "$rc"
 }
 
-cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust]
-  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto"
+cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account a|b]
+  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto" spawn_account=a explicit_account=0 spawn_root=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --worker) role="worker"; shift;;
@@ -2383,12 +2514,15 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       --bg) place="bg"; shift;;
       --tmux) force_tmux=1; shift;;
       --no-trust) pretrust=0; shift;;
+      --account)
+        case "${2:-}" in a|b) spawn_account="$2"; explicit_account=1;; *) die "spawn: --account needs a or b";; esac
+        shift 2;;
       -h|--help) sub_help spawn; return 0;;
       -*) die "spawn: unknown arg '$1' (see: agent-chat spawn --help)";;
       *) [ -n "$name" ] && die "spawn: one name only"; name="$1"; shift;;
     esac
   done
-  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust]'
+  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust] [--account a|b]'
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || die "invalid agent name '$name'"
   [ -d "$dir" ] || die "no such directory: $dir"
   [ "$place" != bg ] || [ "$force_tmux" = 0 ] || die "spawn: --bg and --tmux are different placements — pick one"
@@ -2399,8 +2533,27 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
 
   # default launch command: reuse this session's own CLI flags (minus session
   # selectors), so e.g. --dangerously-skip-permissions carries over
-  [ -n "$cmd" ] || cmd=$(spawner_cmd)
+  if [ -z "$cmd" ] && [ "$spawn_account" = b ]; then cmd=claude; fi
+  if [ -z "$cmd" ]; then
+    cmd=$(spawner_cmd)
+    if [ "$explicit_account" = 1 ] && [ "$(cli_of_cmd "$cmd")" != claude ]; then
+      cmd=claude
+    fi
+  fi
   local cli; cli=$(cli_of_cmd "$cmd")
+
+  if [ "$explicit_account" = 1 ] && [ "$cli" != claude ]; then
+    die "spawn: --account is for Claude Code"
+  fi
+  if [ "$cli" = claude ] && [ "$CC_HOME" != "$HOME/.claude" ]; then spawn_root="$CC_HOME"; fi
+  if [ "$spawn_account" = b ]; then
+    cc_b_ready || die "spawn: Claude B needs a separate config in sess settings with Remote Control off"
+    spawn_root="$CC_B_HOME"
+    cmd=$(cc_b_command "$cmd") || die "spawn: invalid Claude B launch options"
+  fi
+  if [ "$cli" = claude ] && { [ -n "$spawn_root" ] || [ -n "$CC_B_HOME" ] || [ -n "${CLAUDE_CONFIG_DIR:-}" ]; }; then
+    cmd="$(cc_launch_prefix "$spawn_root")$cmd"
+  fi
 
   local record kickoff token="" instructions=""
   record=$(spawn_record "$name" "$role" "$cli" "$dir" "$place") || die "spawn: couldn't prepare the spawn record"
@@ -2429,18 +2582,18 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
   fi
   if [ "$place" = bg ]; then
     [ "$cli" = claude ] || die "spawn --bg starts a Claude Code background session or a Codex daemon thread; '$cmd' is neither"
-    [ "$pretrust" = 0 ] || trust_dir claude "$dir" \
+    [ "$pretrust" = 0 ] || trust_dir claude "$dir" "$spawn_root" \
       || echo "agent-chat: WARNING: couldn't pre-trust $dir — a background session there may stall on the trust prompt" >&2
     local job sid
     token=$(stage_spawn "$record") || die "spawn: couldn't stage the spawn record"
     kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name --spawn-token $token — then check in with: agent-chat read.$instructions"
     job=$(bg_launch "$dir" "$cmd --bg -n $(sq "$name") $(sq "$kickoff")") || exit 1
-    sid=$(job_get "$job" sessionId)
+    sid=$(job_get "$job" sessionId "${spawn_root:-$CC_HOME}")
     if [ -n "$sid" ]; then
       publish_spawn "$record" "$sid" claude || echo "agent-chat: couldn't record spawn for $sid" >&2
     fi
-    echo "Spawned '$name' as Claude Code background session $job (dir: $dir) — no window; humans: claude attach $job"
-    echo "Launch: $cmd --bg -n $name"
+    echo "Spawned '$name' as Claude Code background session $job (dir: $dir) — no window; humans: $(cc_launch_prefix "$spawn_root")claude attach $job"
+    if [ "$spawn_account" = a ]; then echo "Launch: $cmd --bg -n $name"; fi
     echo "Kickoff passed on the command line — it will register itself as '$name' (check: agent-chat who)"
     return 0
   fi
@@ -2582,7 +2735,7 @@ APPLESCRIPT
 
   # record the folder as trusted BEFORE the CLI starts: Claude Code's trust
   # dialog defaults to "No, exit", so it must not appear at all
-  if [ "$pretrust" = 1 ] && ! trust_dir "$cli" "$dir"; then
+  if [ "$pretrust" = 1 ] && ! trust_dir "$cli" "$dir" "$spawn_root"; then
     echo "agent-chat: WARNING: couldn't pre-trust $dir for $cli — a trust dialog may appear" >&2
   fi
 
@@ -2791,6 +2944,15 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
   fi
 
   # 3. build + validate the launch line BEFORE anything is killed
+  if [ "$cli" = claude ] && [ -n "$CC_B_HOME" ]; then
+    local config_root
+    config_root=$(cc_field "$(cc_holder "$sid")" 9)
+    if [ "$config_root" = "$CC_B_HOME" ] || [ "$(spawn_account_of "$sid")" = b ]; then
+      cc_b_ready || die "respawn: Claude B needs Remote Control off"
+      cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"
+      cmd="$(cc_launch_prefix "$CC_B_HOME")$cmd"
+    fi
+  fi
   launch="reset; cd $(sq "$cwd") && $cmd $(sq "$kickoff")"
   printf '%s' "$launch" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || die "respawn: launch line is not valid UTF-8 — nothing was touched"
 
@@ -2864,8 +3026,14 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
 # its locals. Stops the registered job only while Claude Code's live record still
 # proves it (same session, job and process), then starts a FRESH background
 # session with the job's saved options and the kickoff on its command line.
+spawn_account_of() {
+  [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  $JQ -r '.account // empty' "$BASE/spawns/$1.json" 2>/dev/null
+}
+
 respawn_bg() {
-  local job="$bgjob" rec="" again pid="" flags newjob nsid deadline
+  local job="$bgjob" rec="" again pid="" flags newjob nsid deadline root
+  root=$(cc_job_home "$job" "$sid") || die "respawn: cannot prove the Claude profile of registered job $job"
   [ "$cli" = claude ] || die "respawn: '$name' has a background registration but is a '$cli' agent"
   if rec=$(cc_holder "$sid"); then
     pid=$(cc_field "$rec" 1)
@@ -2875,7 +3043,11 @@ respawn_bg() {
     fi
   fi
   if [ "$cmd_given" = 0 ]; then flags=$(job_flags "$job"); cmd="claude${flags:+ $flags}"; fi
-  launch="$cmd --bg -n $(sq "$name") $(sq "$kickoff")"
+  if [ "$root" = "$CC_B_HOME" ]; then
+    cc_b_ready || die "respawn: Claude B needs Remote Control off"
+    cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"
+  fi
+  launch="$(cc_launch_prefix "$root")$cmd --bg -n $(sq "$name") $(sq "$kickoff")"
   printf '%s' "$launch" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || die "respawn: launch line is not valid UTF-8 — nothing was touched"
   if [ "$dry" = 1 ]; then
     echo "DRY RUN — would respawn '$name': ${pid:+stop background job $job (pid $pid), then }in $cwd run: $launch"
@@ -2886,7 +3058,7 @@ respawn_bg() {
   if [ -n "$pid" ]; then
     again=$(cc_holder "$sid") && [ "$(cc_field "$again" 1)" = "$pid" ] && [ "$(cc_field "$again" 4)" = "$job" ] \
       && [ "$(reg_get "$name" session_id)" = "$sid" ] || die "respawn: ownership changed before stop — refusing"
-    "$(cc_bin)" stop "$job" >/dev/null 2>&1 || die "respawn: 'claude stop $job' failed"
+    /bin/sh -c "$(cc_launch_prefix "$root")$(sq "$(cc_bin)") stop $(sq "$job")" >/dev/null 2>&1 || die "respawn: 'claude stop $job' failed"
     deadline=$((SECONDS + 30))
     while cc_record "$pid" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
     cc_record "$pid" >/dev/null && die "respawn: background job $job is still running after claude stop"

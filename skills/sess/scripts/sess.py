@@ -23,7 +23,6 @@ card <session>                          print the park notes
 
 <session> = agent-chat name | Claude session title | session-id (prefix) | path to a .jsonl
 """
-import glob
 import json
 import os
 import shlex
@@ -32,18 +31,16 @@ import sys
 import time
 from datetime import datetime
 
-from sess_branches import CLAUDE_HOME, branch_heads, first_prompt, lineage_title, real_title, transcript_titles
-from sess_state import SESS_DIR, StateStore
-from sess_api import live_sessions, stop_process, strip_all, verify
+from sess_branches import branch_heads, first_prompt, lineage_title, real_title, transcript_titles
+from sess_state import SESS_DIR
+from sess_api import STORE, live_sessions, stop_process, strip_all, verify
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SKILLS = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(SKILLS, "agent-chat", "scripts"))
 import keepalive as ka  # noqa: E402  (session discovery, transcript facts, inbox sending)
 
-CC = str(CLAUDE_HOME)
 SESS = str(SESS_DIR)
-STORE = StateStore()
 BEGIN, END = "<<<PARK NOTES>>>", "<<<END PARK NOTES>>>"
 NOTES_TIMEOUT = 15 * 60
 
@@ -70,7 +67,7 @@ def notes_prompt(orig_sid, agent):
 # ---------- resolving a session ----------
 
 def find_transcript(sid):
-    hits = glob.glob(os.path.join(CC, "projects", "*", sid + ".jsonl"))
+    hits = [str(path) for root in ka.claude_roots() for path in (root / "projects").glob("*/" + sid + ".jsonl")]
     return hits[0] if hits else None
 
 
@@ -79,9 +76,9 @@ def resolve(target):
     if target.endswith(".jsonl") and os.path.exists(target):
         sid = os.path.basename(target)[:-6]
         return sid, target, next((r for r in live_sessions() if r["sessionId"] == sid), None)
-    sid = ka.resolve_session(target) if CC == ka.CC else None
+    sid = ka.resolve_session(target)
     if not sid:
-        hits = [os.path.basename(p)[:-6] for p in glob.glob(os.path.join(CC, "projects", "*", target + "*.jsonl"))]
+        hits = [path.stem for root in ka.claude_roots() for path in (root / "projects").glob("*/" + target + "*.jsonl")]
         sid = hits[0] if len(hits) == 1 else None
     if not sid:
         sys.exit(f"sess: no single session matches '{target}'")
@@ -223,7 +220,7 @@ def cmd_park(args):
     # 1. notes
     notes = None
     if want_notes:
-        if not ka.inbound_ok(rec.get("cwd"), agent):
+        if not ka.inbound_ok(rec.get("cwd"), agent, os.path.dirname(os.path.dirname(rec["_path"]))):
             sys.exit("sess: its inbox won't take outside messages (crossSessionInbound) - ask it yourself to write "
                      "park notes, then run: sess park <session> --no-notes")
         asked = time.time()
@@ -301,6 +298,9 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     park_card = {}
     bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
+    roots = ka.claude_roots()
+    if len(roots) > 1 and os.path.commonpath((str(roots[1]), os.path.abspath(path))) == str(roots[1]):
+        how = f"CLAUDE_CONFIG_DIR={shlex.quote(str(roots[1]))} " + how
     if name != sid[:8]:
         how += f" -n {shlex.quote(name[:80])}"
     if notes:

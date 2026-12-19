@@ -12,7 +12,7 @@ SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _title_cache = {}
 # Transcripts only grow, so the scan state (offset + titles found so far) is kept on disk: after a restart
 # only the bytes added since are read. Keyed by path; identity/signature guard against replaced files.
-_TITLE_CACHE_FILE = CLAUDE_HOME / "sess" / "title-cache.json"
+_TITLE_CACHE_FILE = Path(os.environ.get("SESS_DIR") or CLAUDE_HOME / "sess").expanduser() / "title-cache.json"
 _title_cache_dirty = [False, 0.0]
 
 
@@ -226,21 +226,24 @@ def _read_fact(path, signature, sidecar, sidecar_signature):
                 parent_corrected=bool(marked_parent and parent != marked_parent))
 
 
-def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME):
+def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME, extra_homes=()):
     """Index all forks in the selected projects, even if a kept branch has aged out."""
     if not sids and not paths:
         return {}
     # A session id can exist in several project folders (older Claude copied a session when it was resumed from
     # another folder): keep the most recently written copy, which is the one that continued.
     indexed = {}
-    for p in (claude_home / "projects").glob("*/*.jsonl"):
-        if SESSION_ID.fullmatch(p.stem):
-            other = indexed.get(p.stem)
-            try:
-                if other is None or p.stat().st_mtime > other.stat().st_mtime:
-                    indexed[p.stem] = p
-            except OSError:
-                continue
+    for home in (claude_home, *extra_homes):
+        for p in (home / "projects").glob("*/*.jsonl"):
+            if SESSION_ID.fullmatch(p.stem):
+                other = indexed.get(p.stem)
+                try:
+                    if other is not None and not other.is_relative_to(home):
+                        raise ValueError(f"Multiple Claude profiles contain session {p.stem}")
+                    if other is None or p.stat().st_mtime > other.stat().st_mtime:
+                        indexed[p.stem] = p
+                except OSError:
+                    continue
     indexed.update((p.stem, p) for p in map(Path, paths))
     dirs = {indexed[sid].parent for sid in sids if sid in indexed}
     dirs.update(Path(p).parent for p in paths)

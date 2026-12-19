@@ -19,7 +19,8 @@ from sess_branches import (CLAUDE_HOME, SESSION_ID, branch_heads, first_prompt, 
 from sess_state import StateStore  # noqa: E402
 
 API_VERSION = 1
-STORE = StateStore()
+CLAUDE_PROFILES = True
+STORE = StateStore(claude_roots=_ka.claude_roots)
 _STRIPPER = SKILLS / "session-stripper" / "scripts" / "stripper.py"
 
 load_holds = _ka.load_holds
@@ -46,16 +47,9 @@ def prices(model):
 
 
 def live_sessions():
-    if str(CLAUDE_HOME) == _ka.CC:
-        yield from _ka.live_sessions()
-        return
-    for path in (CLAUDE_HOME / "sessions").glob("*.json"):
-        try:
-            rec = _ka.session_record(str(path))
-        except (OSError, ValueError, TypeError):
-            continue
-        if rec:
-            yield rec
+    for root_index, root in enumerate(_ka.claude_roots()):
+        for rec in _ka.live_sessions(root):
+            yield {**rec, "account": "b" if root_index else "a"}
 
 
 def agent_registry():
@@ -95,12 +89,19 @@ def stop_process(rec, force=False):
         raise RuntimeError(f"session state changed before stopping (now: {again and again.get('status')})")
     if rec.get("kind") not in (None, "interactive") and rec.get("jobId"):
         job = rec["jobId"]
-        r = subprocess.run(["claude", "stop", job], capture_output=True, text=True)
+        root = Path(rec["_path"]).parent.parent
+        env = os.environ.copy()
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        if root != Path(_ka.CC).absolute():
+            if root not in _ka.claude_roots()[1:]:
+                raise RuntimeError("The live Claude job has an unknown account.")
+            env["CLAUDE_CONFIG_DIR"] = str(root)
+        r = subprocess.run(["claude", "stop", job], capture_output=True, text=True, env=env)
         if r.returncode:
             raise RuntimeError(f"claude stop {job} failed: {r.stderr.strip()}")
         # Attaching the old job would resume the unstripped original.
         for _ in range(10):
-            if subprocess.run(["claude", "rm", job], capture_output=True, text=True).returncode == 0:
+            if subprocess.run(["claude", "rm", job], capture_output=True, text=True, env=env).returncode == 0:
                 return f"background job {job} stopped and removed from agent view"
             time.sleep(1)
         return f"background job {job} stopped (still listed in agent view: claude rm {job})"

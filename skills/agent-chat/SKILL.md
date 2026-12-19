@@ -32,7 +32,7 @@ agent-chat screen <name> [N]     # live snapshot of that agent's visible termina
 agent-chat key <name> <key...>   # send keys: escape enter ctrl-c ctrl-d ctrl-b ctrl-o ctrl-r
                                  # ctrl-t ctrl-v tab shift-tab up down left right space backspace
 agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."] [--tab|--pane|--below|--bg]
-                 [--of <agent|pane-id>] [--tmux] [--no-trust]
+                 [--of <agent|pane-id>] [--tmux] [--no-trust] [--account a|b]
                                  # launch a NEW agent — new iTerm window (default), a new tab
                                  # in your window (--tab), a split pane next to you (--pane)
                                  # or under you (--below); --of splits another agent's pane,
@@ -59,6 +59,14 @@ agent-chat whereami              # what THIS session resolves to: cli, session i
 ```
 
 Identity resolves from the session id each CLI exports to its tool commands — `$CLAUDE_CODE_SESSION_ID`, `$CODEX_THREAD_ID` or `$OPENCODE_SESSION_ID` — against `~/.claude/agent-chat/registry/`; `--as <name>` overrides (for humans/testing — an agent of any of the three CLIs never needs it). If more than one of those variables is set (a CLI started from inside another's shell), the nearest CLI in the process ancestry decides; if it cannot disambiguate them, identity resolution refuses.
+
+### Claude account B
+
+Use `agent-chat spawn <name> --worker --bg --account b --prompt "..."` when Victor asks for B, or when A's
+weekly usage is near its limit and B has room. Check both readings in sess before making that choice.
+`--account b` starts a new Claude session using the B config path in sess settings. It keeps B's
+projects, history and jobs separate. Sess uses the spawn record to show the worker under its lead on
+either account. Remote Control stays off for B. Open or continue an existing session on its own account.
 
 ## Rooms
 
