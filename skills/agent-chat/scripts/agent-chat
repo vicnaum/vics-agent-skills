@@ -375,7 +375,7 @@ cmd_register() {
       else
         echo "note: no iTerm/tmux terminal found for this session — chat works, but peers can't wake (nudge), watch or drive it."
       fi;;
-    bg) echo "Background session (Claude Code job $ta): peers wake it through its inbox socket and read its state from Claude Code; there is no terminal to type into or watch (humans: claude attach $ta).";;
+    bg) echo "Background session (Claude Code job $ta): peers wake it through its inbox socket and read its state from Claude Code; there is no terminal to type into or watch (humans: open in sess).";;
     *) echo "Terminal: $tb $ta (found via $tsrc)$([ "$delivery" = api ] && echo '; mail delivery: OpenCode server API')";;
   esac
   [ "$cli" = opencode ] && [ "$delivery" != api ] && \
@@ -1498,7 +1498,7 @@ APPLESCRIPT
 
 # terminal I/O primitives — dispatch on backend ("iterm" uuid | "tmux" pane-id;
 # "bg" job-id is a Claude Code background session, which has no terminal)
-NO_BG_INPUT="background session (Claude Code job %s) has no terminal to type into — wake it with send/nudge (inbox), or open it yourself: claude attach %s"
+NO_BG_INPUT="background session (Claude Code job %s) has no terminal to type into — wake it with send/nudge (inbox), or open job %s in sess"
 
 term_type() { # backend addr text — type WITHOUT submitting
   case "$1" in
@@ -1612,7 +1612,7 @@ bg_screen() {
     tail -n 400 "$transcript" | $JQ -r 'select(.type == "assistant") | .message.content[]? | select(.type == "text") | .text' 2>/dev/null \
       | tail -n 20 | sed 's/^/  /'
   fi
-  echo "(no terminal: humans can open it with 'claude attach $job')"
+  echo "(no terminal: humans can open it in sess)"
 }
 
 # ---------- liveness & status ----------
@@ -1895,7 +1895,7 @@ agent_state() {
   fi
   if [ "$(reg_get "$name" term_backend)" = bg ]; then
     ta=$(reg_get "$name" term_addr)
-    printf 'stopped\tbackground job %s is not running (%s) — resume: claude attach %s\n' \
+    printf 'stopped\tbackground job %s is not running (%s) — resume job %s in sess\n' \
       "$ta" "$(job_get "$ta" state || true)" "$ta"
     return
   fi
@@ -3119,7 +3119,7 @@ respawn_bg() {
     echo "Re-registered: '$name' -> session $nsid (background job $newjob)."
   else
     rlog "$name: WARNING not re-registered after 180s"
-    echo "WARNING: '$name' has not re-registered after 180s — look: agent-chat screen $name (or claude attach $newjob)"
+    echo "WARNING: '$name' has not re-registered after 180s — look: agent-chat screen $name (or open job $newjob in sess)"
     return 1
   fi
 }
@@ -3312,7 +3312,7 @@ Re-arm (as a background shell again): agent-chat watch $argv"
         context-full)
           out="CONTEXT FULL (Prompt is too long) — $why. It can't take another turn: messages to it won't be processed. Remedy: shrink its context"
           case "$why" in
-            *"background job"*) out="$out — background session: strip its transcript with session-stripper and reload it with the respawn skill, or claude attach $(printf '%s' "$why" | sed -n 's/.*background job \([^ ;]*\).*/\1/p') and /compact";;
+            *"background job"*) out="$out — background session: strip its transcript with session-stripper and reload it with the respawn skill, or open it in sess and /compact";;
             *) out="$out — strip it with session-stripper and respawn it, or /compact in its pane (agent-chat type $n \"/compact\" + agent-chat key $n enter)";;
           esac
           out="$out. Stripping tool output alone may not be enough when the transcript is mostly dialogue. Or replace it with a fresh session plus a handoff. Never auto-respawned: a respawn would lose its context";;

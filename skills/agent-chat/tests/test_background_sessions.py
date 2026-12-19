@@ -90,7 +90,8 @@ class StateTest(BackgroundCase):
         self.proc.kill(); self.proc.wait()
         r = self.shell(self.reg('bg', JOB) + 'agent_state peer\n')
         self.assertTrue(r.stdout.startswith('stopped\t'), r.stdout)
-        self.assertIn(f'claude attach {JOB}', r.stdout)
+        self.assertIn(f'resume job {JOB} in sess', r.stdout)
+        self.assertNotIn('claude attach', r.stdout)
 
     def test_live_background_session_overrides_a_stale_pane(self):
         r = self.shell(self.reg('iterm', 'OLD-PANE') + 'resolve_term peer\n')

@@ -136,7 +136,7 @@ class WatchTest(ContextFullCase):
         self.assertIn('session-stripper', r.stdout)
         self.assertIn('mostly dialogue', r.stdout)
         self.assertIn('fresh session plus a handoff', r.stdout)
-        self.assertIn(f'claude attach {JOB} and /compact', r.stdout)
+        self.assertIn('open it in sess and /compact', r.stdout)
         self.assertEqual(self.trace.read_text(), '')     # never auto-respawned
         sig = (self.home/'chat/watch/peer.reported').read_text()
         self.assertEqual(sig, f'context-full|{TID}|Prompt is too long')
