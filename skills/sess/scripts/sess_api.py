@@ -20,7 +20,7 @@ from sess_state import StateStore  # noqa: E402
 
 API_VERSION = 1
 CLAUDE_PROFILES = True
-STORE = StateStore(claude_roots=_ka.claude_roots)
+STORE = StateStore(claude_roots=_ka.transcript_roots)
 _STRIPPER = SKILLS / "session-stripper" / "scripts" / "stripper.py"
 
 load_holds = _ka.load_holds

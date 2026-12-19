@@ -95,6 +95,10 @@ class AccountBSpawn(SpawnCase):
         self.env["CODEX_THREAD_ID"] = OLD
 
     def test_worker_launch_and_record_are_scoped_to_b(self):
+        (self.a / "projects").mkdir()
+        (self.b / "projects").symlink_to(self.a / "projects")
+        (self.a / "history.jsonl").touch()
+        (self.b / "history.jsonl").symlink_to(self.a / "history.jsonl")
         result = self.shell(r'''
 bg_launch() { printf '%s\n' "$2" > "$TRACE"; echo testjob; }
 cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --model haiku"
@@ -105,6 +109,7 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
         self.assertIn("--model haiku", command)
         self.assertIn("--settings", command)
         self.assertNotIn("--remote-control", command)
+        self.assertEqual((self.a / "sess/claude-accounts" / PEER).read_text().strip(), "b")
         record = json.loads((self.home / "chat" / "spawns" / f"{PEER}.json").read_text())
         self.assertEqual((record["account"], record["role"], record["spawned_by"]["session_id"]), ("b", "worker", OLD))
         self.assertFalse((self.home / ".claude.json").exists())

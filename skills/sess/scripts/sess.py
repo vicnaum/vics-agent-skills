@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from sess_branches import branch_heads, first_prompt, lineage_title, real_title, transcript_titles
 from sess_state import SESS_DIR
@@ -77,7 +78,7 @@ def resolve(target):
         return sid, target, next((r for r in live_sessions() if r["sessionId"] == sid), None)
     sid = ka.resolve_session(target)
     if not sid:
-        hits = [path.stem for root in ka.claude_roots() for path in (root / "projects").glob("*/" + target + "*.jsonl")]
+        hits = [path.stem for root in ka.transcript_roots() for path in (root / "projects").glob("*/" + target + "*.jsonl")]
         sid = hits[0] if len(hits) == 1 else None
     if not sid:
         sys.exit(f"sess: no single session matches '{target}'")
@@ -298,7 +299,10 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
     roots = ka.claude_roots()
-    if len(roots) > 1 and os.path.commonpath((str(roots[1]), os.path.abspath(path))) == str(roots[1]):
+    owner = Path(os.environ.get("SESS_DIR") or roots[0] / "sess").expanduser() / "claude-accounts" / fork
+    if owner.exists() and owner.read_text().strip() == "b":
+        if len(roots) < 2:
+            sys.exit("sess: the fork requires Claude B, which is no longer configured")
         how = f"CLAUDE_CONFIG_DIR={shlex.quote(str(roots[1]))} " + how
     if name != sid[:8]:
         how += f" -n {shlex.quote(name[:80])}"

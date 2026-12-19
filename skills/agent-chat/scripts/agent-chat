@@ -897,7 +897,10 @@ cc_b_root_ok() {
   [ "$root" = "$CC_B_HOME" ] || return 1
   case "$root/" in "$a/"*) return 1;; esac
   case "$a/" in "$root/"*) return 1;; esac
-  for part in projects sessions jobs daemon history.jsonl .claude.json .config.json settings.json; do
+  for part in projects history.jsonl; do
+    [ ! -L "$root/$part" ] || [ "$root/$part" -ef "$a/$part" ] || return 1
+  done
+  for part in sessions jobs daemon .claude.json .config.json settings.json; do
     [ ! -L "$root/$part" ] || return 1
   done
   return 0
@@ -1229,6 +1232,7 @@ cc_transcript() { # sid [reported path]
     case "$path" in
       "$root"/projects/*/"$sid.jsonl") [ ! -f "$path" ] || { printf '%s\n' "$path"; return; };;
     esac
+    if [ "$root" = "$CC_B_HOME" ] && [ -L "$root/projects" ]; then continue; fi
     for match in "$root"/projects/*/"$sid.jsonl"; do
       [ ! -f "$match" ] || matches+=("$match")
     done
@@ -2468,6 +2472,12 @@ spawn_record() {
 publish_spawn() { # <spawn-record JSON> <actual child session-id> <actual CLI>
   local sid="$2" file="$BASE/spawns/$2.json"
   case "$sid" in ""|*[!A-Za-z0-9_-]*) return 1;; esac
+  if [ "$3" = claude ] && [[ "$sid" =~ ^[a-f0-9-]{36}$ ]]; then
+    local owner="$SESS_STATE/claude-accounts/$sid"
+    mkdir -p "$SESS_STATE/claude-accounts" || return 1
+    $JQ -er '.account // "a" | select(. == "a" or . == "b")' <<< "$1" > "$owner.tmp.$$" || return 1
+    mv "$owner.tmp.$$" "$owner" || return 1
+  fi
   mkdir -p "$BASE/spawns" &&
     $JQ -e --arg sid "$sid" --arg cli "$3" '. + {session_id:$sid, cli:$cli}' <<< "$1" > "$file.tmp.$$" &&
     mv "$file.tmp.$$" "$file"
@@ -3028,6 +3038,10 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
 # session with the job's saved options and the kickoff on its command line.
 spawn_account_of() {
   [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  if [[ "$1" =~ ^[a-f0-9-]{36}$ ]] && [ -f "$SESS_STATE/claude-accounts/$1" ]; then
+    cat "$SESS_STATE/claude-accounts/$1"
+    return
+  fi
   $JQ -r '.account // empty' "$BASE/spawns/$1.json" 2>/dev/null
 }
 

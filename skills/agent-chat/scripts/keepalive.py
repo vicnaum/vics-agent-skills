@@ -326,9 +326,16 @@ def claude_roots():
         b = Path(extra).expanduser()
         if (b.is_absolute() and b == b.resolve() and b != a.resolve() and not b.is_relative_to(a.resolve())
                 and not a.resolve().is_relative_to(b) and not any((b / name).is_symlink() for name in
-                ("projects", "sessions", "jobs", "daemon", "history.jsonl", ".claude.json", ".config.json", "settings.json"))):
+                ("sessions", "jobs", "daemon", ".claude.json", ".config.json", "settings.json"))
+                and all(not (b / name).is_symlink() or (b / name).resolve() == (a / name).resolve()
+                        for name in ("projects", "history.jsonl"))):
             return a, b
     return (a,)
+
+
+def transcript_roots():
+    roots = claude_roots()
+    return roots[:1] if len(roots) == 2 and (roots[1] / "projects").is_symlink() else roots
 
 
 def live_sessions(claude_home=None):
@@ -343,7 +350,7 @@ def live_sessions(claude_home=None):
 
 
 def transcript_path(sid, cwd, claude_home=None):
-    roots = (Path(claude_home),) if claude_home else claude_roots()
+    roots = (Path(claude_home),) if claude_home else transcript_roots()
     matches = []
     for root in roots:
         projects = root / "projects"

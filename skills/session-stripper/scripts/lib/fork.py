@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import uuid as _uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,6 +120,35 @@ def _resolve_title(base: str, project_dir: Path,
     return candidate
 
 
+def _inherit_account(src, child):
+    """Carry sess ownership before a fork becomes visible, including standalone strips."""
+    if not all(re.fullmatch(r"[a-f0-9-]{36}", key) for key in (src.stem, child)):
+        return
+    a = Path(os.environ.get("SESS_CLAUDE_HOME", "~/.claude")).expanduser()
+    state = Path(os.environ.get("SESS_DIR") or a / "sess").expanduser()
+    if not state.is_dir():
+        return
+    owners = state / "claude-accounts"
+    try:
+        account = (owners / src.stem).read_text().strip()
+    except FileNotFoundError:
+        if src.resolve().is_relative_to((a / "projects").resolve()):
+            account = "a"
+        else:
+            if not (state / "settings.json").is_file():
+                return
+            extra = json.loads((state / "settings.json").read_text()).get("claude_profile_b")
+            if not extra or not src.resolve().is_relative_to((Path(extra).expanduser() / "projects").resolve()):
+                return
+            account = "b"
+    if account not in ("a", "b"):
+        raise ValueError("Invalid saved Claude account.")
+    owners.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=owners, mode="w", delete=False) as out:
+        out.write(account)
+    os.replace(out.name, owners / child)
+
+
 def fork_session(session_path, *,
                  new_session_id: str | None = None,
                  custom_title: str | None = None,
@@ -195,6 +225,7 @@ def fork_session(session_path, *,
         "sessionId": new_sid,
     })
 
+    _inherit_account(src, new_sid)
     _write_envelopes(dst, forked)
     return dst
 

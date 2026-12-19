@@ -63,6 +63,21 @@ class TestForkBasics(unittest.TestCase):
             if sib != self.session_path:
                 sib.unlink()
 
+    def test_two_successive_forks_keep_sess_account(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from lib.fork import fork_session
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ, {"SESS_DIR": state}):
+            owners = Path(state) / "claude-accounts"
+            owners.mkdir()
+            source = self.session_path.with_name(self.info["session_id"] + ".jsonl")
+            source.write_bytes(self.session_path.read_bytes())
+            (owners / source.stem).write_text("b")
+            fork = fork_session(source)
+            child = fork_session(fork)
+            self.assertEqual((owners / child.stem).read_text(), "b")
+
     def test_fork_creates_new_file_with_new_session_id(self):
         from lib.fork import fork_session
         forked = fork_session(self.session_path)
