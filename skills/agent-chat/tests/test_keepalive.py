@@ -27,6 +27,21 @@ def d(**kw):
 
 
 class Decide(unittest.TestCase):
+    def test_hold_cannot_cross_accounts(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, SESS_DIR=root):
+            sid = "held"
+            now = time.time()
+            state = Path(root)
+            (state / "launched.json").write_text(json.dumps({sid: {"account_history": [{"at": now - 60}]}}))
+            with patch.object(ka, "transcript_path", return_value="held.jsonl"), patch.object(
+                    ka, "scan_transcript", return_value={"req_sent": now - 2700}):
+                self.assertEqual(ka.evaluate(dict(sessionId=sid, status="idle", _proc_start=now - 60),
+                                             {sid: now + 600})[0], "skip")
+            self.assertTrue(ka.account_cache_ready(sid, now))
+            (state / "claude-transfers").mkdir()
+            (state / "claude-transfers" / sid).touch()
+            self.assertFalse(ka.account_cache_ready(sid, now))
+
     def test_pings_pending_in_window(self):
         self.assertEqual(d(), ("ping", "work"))
 

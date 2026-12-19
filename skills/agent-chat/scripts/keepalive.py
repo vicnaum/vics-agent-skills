@@ -692,6 +692,14 @@ def send_message(sock_path, text):
         s.close()
 
 
+def account_cache_ready(sid, request):
+    state = Path(os.environ.get("SESS_DIR") or Path(CC) / "sess").expanduser()
+    if (state / "claude-transfers" / sid).exists():
+        return False
+    moves = read_json(state / "launched.json", {}).get(sid, {}).get("account_history", [])
+    return not moves or (request or 0) > moves[-1]["at"]
+
+
 def evaluate(r, holds, holders=1, full=False):
     """-> (action, line, text, facts, reason) for one live session record."""
     sid, cwd, status = r["sessionId"], r.get("cwd"), r.get("status", "?")
@@ -724,6 +732,9 @@ def evaluate(r, holds, holders=1, full=False):
                             pending={"work"}, idle_h=0)
             return "skip", f"{label}: request sent {facts['age_min']:.0f}m ago -> SKIP ({why})", None, None, why
     facts = scan_transcript(path, r["_proc_start"])
+    if not account_cache_ready(sid, facts["req_sent"]):
+        reason = "waiting for a request on the new account"
+        return "skip", f"{label}: {reason}", None, None, reason
     name = agent_name(sid)
     pending, waiting = set(), []
     if hold:
@@ -897,6 +908,9 @@ def run_pass(dry, verbose):
             if (not last or last.get("sessionId") != sid or last.get("status") not in ("idle", "shell")
                     or sum(1 for x in live_sessions() if x["sessionId"] == sid) != 1):
                 record_skip(sid, label, "session changed during the re-check", facts2, recheck=True)
+                continue
+            if not account_cache_ready(sid, facts2["req_sent"]):
+                record_skip(sid, label, "account changed before sending", facts2, recheck=True)
                 continue
             # reserve first (under the pass lock): a failed state write can never lead to a second ping
             sent[sid] = facts2["req_sent"]
