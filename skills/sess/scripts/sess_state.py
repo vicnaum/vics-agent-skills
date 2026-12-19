@@ -180,6 +180,7 @@ class StateStore:
             launches = _read(self.dir / "launched.json")
         except (ValueError, OSError):
             return
+        moves = {}
         for sid in copies:
             fact = facts.get(sid, {})
             source = fact.get("parent")
@@ -188,17 +189,31 @@ class StateStore:
             history = launches.get(sid, {}).get("account_history", [])
             move = next((m for m in reversed(history) if m.get("mode") != "asis"), None)
             if move and move.get("sid") == source:
-                self._join_account_copy(data, source, sid, move.get("title"))
+                moves[sid] = move
+
+        # Resolve all old branch keys before modifying any record. Apply edits
+        # oldest first so a later rename (even back to the original title) wins.
+        plan = []
+        for sid, move in moves.items():
+            origin, seen = sid, set()
+            while origin in moves and origin not in seen:
+                seen.add(origin)
+                origin = branches[origin]["forked_from"]
+            if origin not in seen:
+                plan.append((len(seen), sid, origin))
+        for _, sid, origin in sorted(plan):
+            move = moves[sid]
+            self._join_account_copy(data, move["sid"], sid, move.get("title"), origin)
 
     @staticmethod
-    def _join_account_copy(data, source, target, title):
+    def _join_account_copy(data, source, target, title, origin=None):
         data["links"][target] = source
         if target not in data["splits"]:
             return
         data["splits"].remove(target)
         branches = data["branches"]
         copy = branches.pop(target, {})
-        origin = copy.get("forked_from")
+        origin = origin or copy.get("forked_from")
         if not origin:
             return
         original = branches.setdefault(origin, {})
@@ -208,7 +223,7 @@ class StateStore:
         if copy.get("kept"):
             original["kept"] = True
         for field in ("parent", "role"):
-            if field in copy:
+            if field in copy and copy[field] != origin:
                 original[field] = copy[field]
         for key, rec in branches.items():
             for field in ("parent", "forked_from"):
