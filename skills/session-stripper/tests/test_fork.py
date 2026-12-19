@@ -63,6 +63,32 @@ class TestForkBasics(unittest.TestCase):
             if sib != self.session_path:
                 sib.unlink()
 
+    def test_live_b_before_web_discovery(self):
+        import os
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        from lib.fork import fork_session
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = [Path(directory).resolve() / key for key in ("a", "b")]
+            state = a / "sess"
+            state.mkdir(parents=True)
+            (b / "sessions").mkdir(parents=True)
+            (state / "settings.json").write_text(json.dumps({"claude_profile_b": str(b)}))
+            source = a / "projects" / "sample" / (self.info["session_id"] + ".jsonl")
+            source.parent.mkdir(parents=True)
+            source.write_bytes(self.session_path.read_bytes())
+            (b / "projects").symlink_to(a / "projects")
+            pid = os.getpid()
+            start = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)], text=True,
+                                            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).strip()
+            (b / "sessions" / f"{pid}.json").write_text(json.dumps(
+                {"sessionId": source.stem, "pid": pid, "procStart": start}))
+            with patch.dict(os.environ, {"SESS_DIR": str(state), "SESS_CLAUDE_HOME": str(a)}):
+                fork = fork_session(source)
+            for key in (source.stem, fork.stem):
+                self.assertEqual((state / "claude-accounts" / key).read_text(), "b")
+
     def test_two_successive_forks_keep_sess_account(self):
         import os
         import tempfile

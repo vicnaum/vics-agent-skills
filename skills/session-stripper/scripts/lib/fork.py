@@ -129,8 +129,24 @@ def _inherit_account(src, child):
     if not state.is_dir():
         return
     owners = state / "claude-accounts"
+    # Native B sessions can be parked or stripped before the web collector sees them.
+    # The sibling agent-chat module checks process start times, not just stale PID files.
+    live = set()
+    helper = Path(__file__).resolve().parents[3] / "agent-chat/scripts/keepalive.py"
+    if (state / "settings.json").is_file() and helper.is_file():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("strip_keepalive", helper)
+        ka = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ka)
+        for label, root in zip("ab", ka.claude_roots()):
+            for path in (root / "sessions").glob("*.json"):
+                row = ka.read_json(path, {})
+                if isinstance(row, dict) and row.get("sessionId") == src.stem and ka.session_record(str(path)):
+                    live.add(label)
+        if len(live) > 1:
+            raise ValueError("Multiple live Claude profiles hold this session")
     try:
-        account = (owners / src.stem).read_text().strip()
+        account = next(iter(live)) if live else (owners / src.stem).read_text().strip()
     except FileNotFoundError:
         if src.resolve().is_relative_to((a / "projects").resolve()):
             account = "a"
@@ -144,9 +160,10 @@ def _inherit_account(src, child):
     if account not in ("a", "b"):
         raise ValueError("Invalid saved Claude account.")
     owners.mkdir(exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=owners, mode="w", delete=False) as out:
-        out.write(account)
-    os.replace(out.name, owners / child)
+    for key in (src.stem, child) if live else (child,):
+        with tempfile.NamedTemporaryFile(dir=owners, mode="w", delete=False) as out:
+            out.write(account)
+        os.replace(out.name, owners / key)
 
 
 def fork_session(session_path, *,
