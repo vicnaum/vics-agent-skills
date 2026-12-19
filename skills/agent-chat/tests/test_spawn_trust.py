@@ -7,6 +7,7 @@ TRACE. Nothing reaches iTerm, tmux or a real CLI.
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -89,10 +90,23 @@ class AccountBSpawn(SpawnCase):
         self.b = self.home / "claude B"
         (self.a / "sess").mkdir(parents=True)
         (self.b / "jobs" / "testjob").mkdir(parents=True)
+        (self.a / "sess/hooks-settings-b.json").write_text(json.dumps({"statusLine": {"command": "status"}}))
         (self.a / "sess/settings.json").write_text(json.dumps({"claude_profile_b": str(self.b.resolve())}))
         (self.b / ".claude.json").write_text(json.dumps({"remoteControlAtStartup": False}))
         (self.b / "jobs/testjob/state.json").write_text(json.dumps({"sessionId": PEER}))
         self.env["CODEX_THREAD_ID"] = OLD
+
+    def test_mirrored_hooks_are_not_appended_to_inline_settings(self):
+        (self.b / "settings.json").write_text(json.dumps({"hooks": {
+            "Stop": [{"hooks": [{"command": "~/.claude/agent-chat/agent-chat hook Stop"}]}]}}))
+        result = self.shell("cc_b_command claude")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        inline = json.loads(shlex.split(result.stdout)[-1])
+        self.assertNotIn("Stop", inline["hooks"])
+        self.assertIn("SessionStart", inline["hooks"])
+        self.assertIn("statusLine", inline)
+        (self.a / "sess/hooks-settings-b.json").unlink()
+        self.assertNotEqual(self.shell("cc_b_command claude").returncode, 0)
 
     def test_worker_launch_and_record_are_scoped_to_b(self):
         (self.a / "projects").mkdir()

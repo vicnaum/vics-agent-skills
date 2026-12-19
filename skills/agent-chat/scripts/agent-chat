@@ -944,13 +944,13 @@ cc_launch_prefix() {
 }
 
 cc_b_command() {
-  python3 - "$1" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" <<'PY_B'
+  python3 - "$1" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" "$CC_B_HOME" <<'PY_B'
 import json
 from pathlib import Path
 import shlex
 import sys
 argv = shlex.split(sys.argv[1])
-state, home, chat, executable = sys.argv[2:]
+state, home, chat, executable, b_home = sys.argv[2:]
 
 if not argv or Path(argv[0]).name != "claude":
     sys.exit("Claude B requires a direct claude command.")
@@ -982,10 +982,21 @@ while i < len(argv):
 try:
     settings = json.loads((Path(state) / "hooks-settings-b.json").read_text())
 except FileNotFoundError:
-    settings = {}
+    sys.exit("Claude B hooks are missing. Wait for sess to sync settings before launching.")
+user = Path(b_home) / "settings.json"
+installed = json.loads(user.read_text()).get("hooks", {}) if user.exists() else {}
+def installed_hook(hook, event):
+    try:
+        args = shlex.split(hook.get("command", ""))
+    except ValueError:
+        return False
+    return len(args) >= 3 and Path(args[-3]).name == "agent-chat" and args[-2:] == ["hook", event]
+
 settings.setdefault("env", {}).update(AGENT_CHAT_HOME=chat, SESS_DIR=state, SESS_CLAUDE_HOME=home)
 hooks = settings.setdefault("hooks", {})
 for event in ("SessionStart", "PostToolUse", "UserPromptSubmit", "PermissionRequest", "Stop"):
+    if any(installed_hook(h, event) for group in installed.get(event, []) for h in group.get("hooks", [])):
+        continue
     command = shlex.join([executable, "hook", event])
     hooks.setdefault(event, []).append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
 out += ["--settings", json.dumps(settings, separators=(",", ":"))]
@@ -2962,14 +2973,20 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
   fi
 
   # 3. build + validate the launch line BEFORE anything is killed
-  if [ "$cli" = claude ] && [ -n "$CC_B_HOME" ]; then
+  if [ "$cli" = claude ]; then
     local config_root
     config_root=$(cc_field "$(cc_holder "$sid")" 9)
-    if [ "$config_root" = "$CC_B_HOME" ] || [ "$(spawn_account_of "$sid")" = b ]; then
+    if [ -z "$config_root" ] && [ "$(spawn_account_of "$sid")" = b ]; then
+      [ -n "$CC_B_HOME" ] || die "respawn: Claude B is unavailable"
+      config_root="$CC_B_HOME"
+    fi
+    if [ -n "$CC_B_HOME" ] && [ "$config_root" = "$CC_B_HOME" ]; then
       cc_b_ready || die "respawn: Claude B needs Remote Control off"
       cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"
-      cmd="$(cc_launch_prefix "$CC_B_HOME")$cmd"
+    else
+      config_root="$CC_HOME"
     fi
+    cmd="$(cc_launch_prefix "$config_root")$cmd"
   fi
   launch="reset; cd $(sq "$cwd") && $cmd $(sq "$kickoff")"
   printf '%s' "$launch" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || die "respawn: launch line is not valid UTF-8 — nothing was touched"
