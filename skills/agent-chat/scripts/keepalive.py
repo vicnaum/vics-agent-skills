@@ -344,12 +344,20 @@ def live_sessions(claude_home=None):
 
 def transcript_path(sid, cwd, claude_home=None):
     roots = (Path(claude_home),) if claude_home else claude_roots()
+    matches = []
     for root in roots:
-        exact = root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd or "") / (sid + ".jsonl")
-        if exact.exists():
-            return str(exact)
-    hits = [path for root in roots for path in (root / "projects").glob(f"*/{sid}.jsonl")]
-    return str(hits[0]) if hits else None
+        projects = root / "projects"
+        exact = projects / re.sub(r"[^A-Za-z0-9]", "-", cwd or "") / (sid + ".jsonl")
+        if cwd and exact.exists() and exact.resolve().is_relative_to(projects.resolve()):
+            matches.append(exact)
+            continue
+        hits = [path for path in projects.glob(f"*/{sid}.jsonl")
+                if path.resolve().is_relative_to(projects.resolve())]
+        if hits:
+            matches.append(hits[0])
+    if len(matches) > 1:
+        raise ValueError(f"Multiple Claude profiles contain session {sid}")
+    return str(matches[0]) if matches else None
 
 
 def text_of(content):

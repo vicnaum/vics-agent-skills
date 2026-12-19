@@ -235,7 +235,7 @@ def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME, extra_homes=())
     indexed = {}
     for home in (claude_home, *extra_homes):
         for p in (home / "projects").glob("*/*.jsonl"):
-            if SESSION_ID.fullmatch(p.stem):
+            if SESSION_ID.fullmatch(p.stem) and (home == claude_home or p.resolve().is_relative_to(home / "projects")):
                 other = indexed.get(p.stem)
                 try:
                     if other is not None and not other.is_relative_to(home):

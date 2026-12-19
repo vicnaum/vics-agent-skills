@@ -89,12 +89,12 @@ def stop_process(rec, force=False):
         raise RuntimeError(f"session state changed before stopping (now: {again and again.get('status')})")
     if rec.get("kind") not in (None, "interactive") and rec.get("jobId"):
         job = rec["jobId"]
-        root = Path(rec["_path"]).parent.parent
+        root = Path(rec["_path"]).parent.parent.resolve()
+        if root not in {home.resolve() for home in _ka.claude_roots()}:
+            raise RuntimeError("The live Claude job has an unknown account.")
         env = os.environ.copy()
         env.pop("CLAUDE_CONFIG_DIR", None)
-        if root != Path(_ka.CC).absolute():
-            if root not in _ka.claude_roots()[1:]:
-                raise RuntimeError("The live Claude job has an unknown account.")
+        if root != (Path.home() / ".claude").resolve():
             env["CLAUDE_CONFIG_DIR"] = str(root)
         r = subprocess.run(["claude", "stop", job], capture_output=True, text=True, env=env)
         if r.returncode:

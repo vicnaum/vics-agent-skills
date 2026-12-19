@@ -67,8 +67,7 @@ def notes_prompt(orig_sid, agent):
 # ---------- resolving a session ----------
 
 def find_transcript(sid):
-    hits = [str(path) for root in ka.claude_roots() for path in (root / "projects").glob("*/" + sid + ".jsonl")]
-    return hits[0] if hits else None
+    return ka.transcript_path(sid, None)
 
 
 def resolve(target):
