@@ -46,7 +46,7 @@ The web app uses `scripts/sess_api.py` (API version 1) for the skills integratio
 
 ## Claude accounts
 
-New Claude sessions use A by default. Choose B in New when Victor requests it, or when A's weekly
+New Claude sessions use A by default. Choose B in New when the user requests it, or when A's weekly
 usage is near its limit and B has room. Check both meters at the bottom of the sidebar. For a worker,
 pass `--account b` to `agent-chat spawn --worker --bg`. The B badge identifies the session's account.
 Worker placement follows the lead that started it. Resume or attach an existing session on its own

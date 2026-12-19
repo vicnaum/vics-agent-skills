@@ -1,6 +1,6 @@
 ---
 name: agent-chat
-description: "Local chat and terminal control for concurrent Claude Code, Codex and OpenCode sessions. Use to register or rebind an agent identity; read rooms or send peer messages; wake, observe or control a peer; spawn a worker; replace a dead/tripped peer in its pane; watch a fleet for failures; or install cross-CLI delivery hooks. Messages use local rooms, hooks, Claude Code's inbox socket or OpenCode's API. Terminal control supports iTerm2 and headless tmux, with current-session ownership checks; Claude Code background sessions (claude --bg, ←) are found, woken and watched without a terminal. For restarting your own CLI while resuming its session, use the companion respawn skill."
+description: "Local chat and terminal control for concurrent Claude Code, Codex and OpenCode sessions. Use to register or rebind an agent identity; read rooms or send peer messages; wake, observe or control a peer; spawn a worker, also on the user's second Claude account ("Claude B", "worker B", "agent on B", "B account": agent-chat spawn --account b, never the built-in Agent tool); replace a dead/tripped peer in its pane; watch a fleet for failures; or install cross-CLI delivery hooks. Messages use local rooms, hooks, Claude Code's inbox socket or OpenCode's API. Terminal control supports iTerm2 and headless tmux, with current-session ownership checks; Claude Code background sessions (claude --bg, ←) are found, woken and watched without a terminal. For restarting your own CLI while resuming its session, use the companion respawn skill."
 ---
 
 # Agent Chat
@@ -62,8 +62,10 @@ Identity resolves from the session id each CLI exports to its tool commands — 
 
 ### Claude account B
 
-Use `agent-chat spawn <name> --worker --bg --account b --prompt "..."` when Victor asks for B, or when A's
-weekly usage is near its limit and B has room. Check both readings in sess before making that choice.
+When the user says "Claude B", "worker B", "agent B", "on B", "on the B account" or "the second account",
+they mean a real Claude session on their second Claude subscription, not a subagent and not a smaller model.
+Start it with `agent-chat spawn <name> --worker --bg --account b --prompt "..."`. Never use the built-in
+Agent/Task tool or a Haiku subagent for this. Also use B when A's weekly usage is near its limit and B has room. Check both readings in sess before making that choice.
 `--account b` starts a new Claude session using the B config path in sess settings. It keeps B's
 projects, history and jobs separate. Sess uses the spawn record to show the worker under its lead on
 either account. Remote Control stays off for B. Open or continue an existing session on its own account.
