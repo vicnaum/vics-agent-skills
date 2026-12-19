@@ -317,8 +317,8 @@ def session_record(path):
     return r
 
 
-def claude_roots():
-    a = Path(CC).absolute()
+def claude_roots(home=None):
+    a = Path(home or CC).absolute()
     state = Path(os.environ.get("SESS_DIR") or a / "sess").expanduser()
     settings = read_json(state / "settings.json", {})
     extra = settings.get("claude_profile_b") if isinstance(settings, dict) else None

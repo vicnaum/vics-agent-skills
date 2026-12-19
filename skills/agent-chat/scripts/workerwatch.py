@@ -151,9 +151,16 @@ def attached_viewer(job):
     return False
 
 
-def stop_claude_job(job):
+def stop_claude_job(job, home=None):
+    env = os.environ.copy()
+    root = Path(home or keepalive.CC)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if root != Path.home() / ".claude":
+        env["CLAUDE_CONFIG_DIR"] = str(root)
+    if root != Path(keepalive.CC):
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     try:
-        result = subprocess.run([claude_bin(), "stop", job], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([claude_bin(), "stop", job], env=env, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
     detail = (result.stderr or result.stdout).strip()
@@ -317,16 +324,23 @@ class SessionState:
     raw_status: str = ""
     kind: str = ""
     job_id: str = ""
+    home: Path = None
 
 
 class Sessions:
     def __init__(self, claude_home):
         self.home = claude_home
+        self.roots = keepalive.claude_roots(claude_home)
         self.holders = defaultdict(list)
-        for record in keepalive.live_sessions(claude_home):
+        for record in self.discover():
             self.holders[record["sessionId"]].append(record)
         self.rpc = None
         self.daemon_failed = False
+
+    def discover(self):
+        for root in self.roots:
+            for record in keepalive.live_sessions(root):
+                yield dict(record, _home=root)
 
     def close(self):
         if self.rpc:
@@ -364,30 +378,38 @@ class Sessions:
             return SessionState("unknown")
         holders = self.holders[sid]
         if refresh:
-            holders = [record for record in keepalive.live_sessions(self.home) if record["sessionId"] == sid]
+            holders = [record for record in self.discover() if record["sessionId"] == sid]
         if len(holders) > 1:
             return SessionState("unknown")
         record = holders[0] if holders else {}
         cwd = record.get("cwd") or agent.get("cwd") or ""
-        path = self.home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / (sid + ".jsonl")
-        if not path.is_file():
-            path = next(self.home.glob(f"projects/*/{sid}.jsonl"), None)
+        home = record.get("_home")
+        job_id = agent.get("term_addr") or ""
+        job = {}
+        if not home and agent.get("term_backend") == "bg" and SESSION.fullmatch(job_id):
+            matches = [(root, state) for root in self.roots
+                       if (state := object_at(root / "jobs" / job_id / "state.json")).get("sessionId") == sid]
+            if len(matches) > 1:
+                return SessionState("unknown")
+            if matches:
+                home, job = matches[0]
+        paths = {Path(hit).resolve() for root in ((home,) if home else self.roots)
+                 if (hit := keepalive.transcript_path(sid, cwd, root))}
+        if len(paths) > 1:
+            return SessionState("unknown")
+        path = next(iter(paths), None)
         if record:
             state = record.get("status") or "unknown"
             if state == "shell":
                 state = "idle" if record.get("kind") == "bg" and path and keepalive.turn_ended(path) else "busy"
             return SessionState(state, cwd, path, record.get("waitingFor") or "",
                                 proc_start=record.get("_proc_start", 0), raw_status=record.get("status") or "unknown",
-                                kind=record.get("kind") or "", job_id=record.get("jobId") or "")
+                                kind=record.get("kind") or "", job_id=record.get("jobId") or "", home=home)
         # A missing holder is authoritative for a registered background job.
         # With a terminal registration alone, absence might mean missing hooks.
         if agent.get("term_backend") == "bg":
-            job_id = agent.get("term_addr") or ""
-            job = object_at(self.home / "jobs" / job_id / "state.json") if SESSION.fullmatch(job_id) else {}
-            if job.get("sessionId") != sid:
-                job = {}
             return SessionState("stopped", cwd, path, job.get("detail") or "", raw_status="stopped",
-                                kind="bg", job_id=job_id)
+                                kind="bg", job_id=job_id, home=home)
         return SessionState("unknown", cwd, path)
 
     def background_work(self, agent, live):
@@ -435,7 +457,8 @@ def lifecycle(path, claude_home, claude_ids, live):
             sys.path.insert(0, str(SESS_SCRIPTS))
         from sess_branches import branch_ids, transcript_facts
         tracked = set(entries) | set(current)
-        facts = transcript_facts(claude_ids | tracked, claude_home=claude_home)
+        facts = transcript_facts(claude_ids | tracked, claude_home=claude_home,
+                                 extra_homes=keepalive.claude_roots(claude_home)[1:])
         ids, _, _, _ = branch_ids(facts, live=live, tracked=tracked, splits=data.get("splits") or (),
                                    links=data.get("links"))
         entries.update({sid: entries[bid] for sid, bid in ids.items() if bid in entries})
@@ -734,8 +757,8 @@ class Watchdog:
             raise RuntimeError("parent has no writable home room")
         hint = (f"claude attach {live.job_id}" if reg.get("cli") != "codex"
                 else f"codex resume {reg['session_id']}")
-        message = (f"watchdog: retired idle worker {reg['name']} after {hours}h "
-                   f"(resume from sess, or `{hint}`)")
+        resume = "resume from sess on B" if live.home and live.home != self.sessions.home else f"resume from sess, or `{hint}`"
+        message = f"watchdog: retired idle worker {reg['name']} after {hours}h ({resume})"
         marker = json.dumps([reg["session_id"], parent["session_id"], "retired"], separators=(",", ":"))
         path = self.base / "rooms" / (room + ".jsonl")
         existing = {row.get("watchdog_id") for _, row in json_lines(path) if row.get("from") == "watchdog"}
@@ -772,7 +795,7 @@ class Watchdog:
         if reg.get("cli") == "codex":
             retired, detail = self.sessions.unload_codex(reg["session_id"])
         elif live.kind == "bg" and live.job_id and live.job_id == reg.get("term_addr"):
-            retired, detail = stop_claude_job(live.job_id)
+            retired, detail = stop_claude_job(live.job_id, live.home)
             if retired and self.sessions.get(reg, refresh=True).status != "stopped":
                 retired, detail = False, "claude stop returned but the job is still running"
         else:
@@ -929,7 +952,7 @@ class Watchdog:
             if blocker:
                 continue
             minutes = max(1, int(idle_seconds // 60))
-            retired, detail = stop_claude_job(live.job_id)
+            retired, detail = stop_claude_job(live.job_id, live.home)
             if retired and self.sessions.get(reg, refresh=True).status != "stopped":
                 retired, detail = False, "claude stop returned but the job is still running"
             if not retired:

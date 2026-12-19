@@ -313,6 +313,23 @@ class WorkerWatchTest(unittest.TestCase):
             self.assertTrue(watch.attached_viewer('job-child'))
             self.assertFalse(watch.attached_viewer('missing-job'))
 
+    def test_second_profile_and_duplicate_holder(self):
+        b = self.claude.parent / "b"
+        self.put(self.claude / "sess/settings.json", {"claude_profile_b": str(b)})
+        self.worker.update(term_addr="job-child")
+        self.put(b / "jobs/job-child/state.json", {"sessionId": "child", "detail": "B stopped"})
+        with patch.object(watch.keepalive, "live_sessions", side_effect=lambda root: self.records if root == b else []):
+            sessions = watch.Sessions(self.claude)
+            self.assertEqual(sessions.get(self.parent).home, b)
+            self.assertEqual(sessions.get(self.worker, refresh=True).status, "idle")
+        with patch.object(watch.keepalive, "live_sessions", return_value=self.records):
+            self.assertEqual(sessions.get(self.worker, refresh=True).status, "unknown")
+        with patch.object(watch.keepalive, "live_sessions", return_value=[]):
+            self.assertEqual(sessions.get(self.worker, refresh=True).detail, "B stopped")
+        with patch.object(watch.subprocess, "run", return_value=CompletedProcess([], 0, "", "")) as run:
+            watch.stop_claude_job("job-child", b)
+            self.assertEqual(run.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(b))
+
     def test_claude_retirement_uses_resumable_stop_command(self):
         result = CompletedProcess([], 0, 'stopped', '')
         with patch.object(watch.subprocess, 'run', return_value=result) as run:
@@ -346,14 +363,14 @@ class WorkerWatchTest(unittest.TestCase):
     def test_idle_claude_worker_is_stopped_and_parent_is_not_woken(self):
         self.make_retireable_claude()
 
-        def stop(job):
+        def stop(job, home):
             self.assertEqual(job, 'job-child')
             self.records.pop()
             return True, ''
 
         with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
             self.assertEqual(self.run_watch(), [])
-        stopped.assert_called_once_with('job-child')
+        stopped.assert_called_once_with('job-child', self.claude)
         self.assertEqual(self.notices(), [
             'watchdog: retired idle worker kid after 1h '
             '(resume from sess, or `claude attach job-child`)'])
@@ -367,7 +384,7 @@ class WorkerWatchTest(unittest.TestCase):
     def test_resumed_retired_worker_gets_a_fresh_idle_window(self):
         self.make_retireable_claude()
 
-        def stop_first(job):
+        def stop_first(job, home):
             self.records.pop()
             return True, ''
 
@@ -383,7 +400,7 @@ class WorkerWatchTest(unittest.TestCase):
             self.run_watch(600 + 70 * 60)
             stop.assert_not_called()
             self.run_watch(600 + 70 * 60 + 1)
-            stop.assert_called_once_with('job-child')
+            stop.assert_called_once_with('job-child', self.claude)
 
     def test_dry_run_lists_retirements_without_stopping_or_notifying(self):
         self.make_retireable_claude()
@@ -398,13 +415,13 @@ class WorkerWatchTest(unittest.TestCase):
     def test_worker_older_than_alert_retention_is_still_retired(self):
         self.make_retireable_claude(idle_minutes=49 * 60)
 
-        def stop(job):
+        def stop(job, home):
             self.records.pop()
             return True, ''
 
         with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
             self.run_watch()
-        stopped.assert_called_once_with('job-child')
+        stopped.assert_called_once_with('job-child', self.claude)
 
     def assert_retirement_blocked(self):
         with patch.object(watch, 'stop_claude_job') as stop:
@@ -435,13 +452,13 @@ class WorkerWatchTest(unittest.TestCase):
         self.make_retireable_claude()
         self.records.pop(0)
 
-        def stop(job):
+        def stop(job, home):
             self.records.pop()
             return True, ''
 
         with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
             self.run_watch()
-        stopped.assert_called_once_with('job-child')
+        stopped.assert_called_once_with('job-child', self.claude)
         self.assertIn('retired idle worker kid', self.notices()[0])
 
     def test_stopped_parent_unread_worker_report_still_blocks_retirement(self):
@@ -455,14 +472,14 @@ class WorkerWatchTest(unittest.TestCase):
         self.spawn.update(role='session', explicit=True)
         self.put(self.base / 'spawns/child.json', self.spawn)
 
-        def stop(job):
+        def stop(job, home):
             self.assertEqual(job, 'job-child')
             self.records.pop()
             return True, ''
 
         with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
             self.assertEqual(self.run_watch(), [])
-        stopped.assert_called_once_with('job-child')
+        stopped.assert_called_once_with('job-child', self.claude)
         self.assertEqual(self.notices(), [])
         self.assertIn('hibernated cold background session kid [child] after 71m',
                       (self.base / 'workerwatch.log').read_text())
@@ -503,14 +520,14 @@ class WorkerWatchTest(unittest.TestCase):
                 return False
             return original_is_dir(path)
 
-        def stop_job(job):
+        def stop_job(job, home):
             self.records.pop()
             return True, ''
 
         with patch.object(Path, 'is_dir', no_spawn_directory), \
              patch.object(watch, 'stop_claude_job', side_effect=stop_job) as stop:
             self.run_watch()
-        stop.assert_called_once_with('job-child')
+        stop.assert_called_once_with('job-child', self.claude)
 
     def test_auto_folder_boundary_and_explicit_session(self):
         self.records[-1]['cwd'] = self.spawn['dir'] = '/project-other/child'
