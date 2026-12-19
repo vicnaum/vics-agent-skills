@@ -28,3 +28,13 @@ class ProfileStopTest(unittest.TestCase):
             self.assertEqual([call.args[0][1] for call in run.call_args_list], ["stop", "rm"])
             for call in run.call_args_list:
                 self.assertEqual(call.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(home))
+
+    def test_park_hints_keep_b_in_sess(self):
+        import sess
+        with tempfile.TemporaryDirectory() as state, patch.object(sess, "SESS_DIR", state):
+            owners = Path(state) / "claude-accounts"
+            owners.mkdir()
+            (owners / "fork").write_text("b")
+            for bg in (False, True):
+                self.assertEqual(sess.park_resume_hint("fork", bg, "/tmp", "name"), "open fork in sess on Claude B")
+                self.assertIn("&& claude ", sess.park_resume_hint("original", bg, "/tmp", "name"))

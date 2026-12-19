@@ -267,6 +267,16 @@ def park_after_own_notes(sid, path, rec):
     finish_park(sid, path, rec, facts, name, ka.agent_name(sid), notes)
 
 
+def park_resume_hint(fork, bg, cwd, name):
+    owner = Path(SESS_DIR) / "claude-accounts" / fork
+    if owner.exists() and owner.read_text().strip() != "a":
+        return f"open {fork} in sess on Claude B"
+    how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
+    if name:
+        how += f" -n {shlex.quote(name[:80])}"
+    return f"cd {shlex.quote(cwd)} && {how}"
+
+
 def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     # 2. strip into a fork
     live = {r["sessionId"] for r in live_sessions()}
@@ -297,21 +307,13 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     cwd = (rec or {}).get("cwd") or transcript_meta(path)[0] or ""
     park_card = {}
     bg = bool(rec and rec.get("kind") not in (None, "interactive") and rec.get("jobId"))
-    how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
-    roots = ka.claude_roots()
-    owner = Path(os.environ.get("SESS_DIR") or roots[0] / "sess").expanduser() / "claude-accounts" / fork
-    if owner.exists() and owner.read_text().strip() == "b":
-        if len(roots) < 2:
-            sys.exit("sess: the fork requires Claude B, which is no longer configured")
-        how = f"CLAUDE_CONFIG_DIR={shlex.quote(str(roots[1]))} " + how
-    if name != sid[:8]:
-        how += f" -n {shlex.quote(name[:80])}"
+    how = park_resume_hint(fork, bg, cwd, name if name != sid[:8] else None)
     if notes:
         park_card["notes"] = f"# {name}\nparked {datetime.now():%Y-%m-%d %H:%M} · resume: {how}\n\n{notes}\n"
     STORE.set_state("parked", sid=sid, path=path, live={r["sessionId"] for r in live_sessions()},
                     current=fork, park_title=name if name != sid[:8] else None, agent=agent, cwd=cwd, parked_ctx=facts["ctx"],
                     fork_ctx=fk["ctx"], background=bg, **park_card)
-    print(f"  {stopped}; parked.\n  resume: cd {shlex.quote(cwd)} && {how}")
+    print(f"  {stopped}; parked.\n  resume: {how}")
 
 
 # ---------- the rest ----------
