@@ -21,7 +21,7 @@ from lib.persist_message import persist_message
 from lib.persist_range import persist_range
 from lib.migrate_persisted import migrate_persisted
 from lib.replace_images import list_images, replace_images
-from lib.fork import fork_session, cli_fork
+from lib.fork import fork_session, cli_fork, resume_hint
 from lib.compact_range import compact_range
 
 
@@ -357,7 +357,10 @@ def _finish_fork(args):
     sid = Path(fork).stem
     print()
     print(f"Stripped session: {fork}")
-    print(f"Resume it:        claude -r {sid}")
+    hint = resume_hint(sid)
+    print(f"Resume it:        {hint}")
+    if not hint.startswith("claude -r "):
+        return
     print(f"  (stripping your own live session? respawn.sh {sid}; the original "
           f"{Path(args._pt_source).stem} is untouched)")
 

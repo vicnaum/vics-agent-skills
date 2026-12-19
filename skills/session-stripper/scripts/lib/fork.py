@@ -328,6 +328,18 @@ def find_reusable_fork(source_path):
 
 # CLI-level convenience: a wrapper that validates the source, prints
 # user-facing details, and returns the new path.
+def resume_hint(sid, *, owner_sid=None):
+    home = Path(os.environ.get("SESS_CLAUDE_HOME", "~/.claude")).expanduser()
+    state = Path(os.environ.get("SESS_DIR") or home / "sess").expanduser()
+    if re.fullmatch(r"[a-f0-9-]{36}", sid):
+        try:
+            if (state / "claude-accounts" / (owner_sid or sid)).read_text().strip() == "b":
+                return f"open {sid} in sess on Claude B"
+        except FileNotFoundError:
+            pass
+    return f"claude -r {sid}"
+
+
 def cli_fork(session_path, *, custom_title: str | None = None,
              operation: str | None = None) -> Path:
     dst = fork_session(session_path, custom_title=custom_title,
@@ -335,6 +347,6 @@ def cli_fork(session_path, *, custom_title: str | None = None,
     print(f"Forked: {dst}")
     new_sid = dst.stem
     print(f"New sessionId: {new_sid}")
-    print(f"Resume original: claude -r {Path(session_path).expanduser().stem}")
-    print(f"Resume fork:     claude -r {new_sid}")
+    print(f"Resume original: {resume_hint(Path(session_path).expanduser().stem, owner_sid=new_sid)}")
+    print(f"Resume fork:     {resume_hint(new_sid)}")
     return dst

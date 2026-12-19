@@ -103,6 +103,8 @@ class TestForkBasics(unittest.TestCase):
             fork = fork_session(source)
             child = fork_session(fork)
             self.assertEqual((owners / child.stem).read_text(), "b")
+            from lib.fork import resume_hint
+            self.assertIn("Claude B", resume_hint(child.stem))
 
     def test_fork_creates_new_file_with_new_session_id(self):
         from lib.fork import fork_session
