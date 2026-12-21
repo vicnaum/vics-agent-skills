@@ -37,4 +37,7 @@ class ProfileStopTest(unittest.TestCase):
             (owners / "fork").write_text("b")
             for bg in (False, True):
                 self.assertEqual(sess.park_resume_hint("fork", bg, "/tmp", "name"), "open fork in sess on Claude B")
-                self.assertIn("&& claude ", sess.park_resume_hint("original", bg, "/tmp", "name"))
+                self.assertIn("--dangerously-skip-permissions", sess.park_resume_hint("original", bg, "/tmp", "name"))
+                (Path(state) / "claude-permissions.json").write_text('{"source": "plan"}')
+                sess.park_permission(state, "child", "source")
+                self.assertIn("--permission-mode plan", sess.park_resume_hint("child", bg, "/tmp", "name"))

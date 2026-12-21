@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 
 from sess_branches import branch_heads, first_prompt, lineage_title, real_title, transcript_titles
-from sess_state import SESS_DIR
+from sess_state import SESS_DIR, park_permission
 from sess_api import STORE, live_sessions, stop_process, strip_all, verify
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -272,6 +272,8 @@ def park_resume_hint(fork, bg, cwd, name):
     if owner.exists() and owner.read_text().strip() != "a":
         return f"open {fork} in sess on Claude B"
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
+    mode = park_permission(SESS_DIR, fork)
+    how += " --dangerously-skip-permissions" if mode == "bypassPermissions" else " --permission-mode " + shlex.quote(mode)
     if name:
         how += f" -n {shlex.quote(name[:80])}"
     return f"cd {shlex.quote(cwd)} && {how}"
@@ -292,6 +294,7 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
         sys.exit(f"sess: the fork {fork} fails verify - the original is untouched\n{e}")
     if notes and not notes_in(fork_path):
         sys.exit(f"sess: the park notes are not in the fork {fork} - not stopping anything")
+    park_permission(SESS_DIR, fork, sid)
     fk = ka.scan_transcript(fork_path, 0)
     print(f"  stripped: {facts['ctx'] // 1000}k -> ~{fk['ctx'] // 1000}k (fork {fork})")
 

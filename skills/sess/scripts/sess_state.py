@@ -38,6 +38,19 @@ def _write(path, content):
             tmp.unlink(missing_ok=True)
 
 
+def park_permission(directory, fork, source=None):
+    """Share the server's session choices and its edit_json lock across a park."""
+    path = Path(directory) / "claude-permissions.json"
+    if source and path.exists():
+        with open(str(path) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            choices = _read(path)
+            if source in choices:
+                choices[fork] = choices[source]
+                _write(path, json.dumps(choices).encode())
+    return _read(path).get(fork, "bypassPermissions")
+
+
 def _member(key):
     return key.split(":", 1)[-1] if not key.startswith("codex:") else key
 
