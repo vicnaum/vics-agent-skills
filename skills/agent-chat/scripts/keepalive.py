@@ -79,6 +79,7 @@ except (OSError, ValueError):
     pass
 
 PRICES = {  # $/MTok input, cache read (for the log's cost estimate only)
+    "claude-opus-5-6": (4, 0.2), "claude-sonnet-5-6": (2, 0.1),
     "claude-opus-5-5": (4, 0.2), "claude-sonnet-5-5": (2, 0.1), "claude-fable-5-2": (8, 0.2),
     "claude-haiku-5-5": (0.1, 0.01),
 }
