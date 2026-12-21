@@ -943,6 +943,40 @@ cc_launch_prefix() {
   fi
 }
 
+# Inherited flags are shell-quoted argv from job_flags or launch_cmd. An
+# explicit --cmd belongs to the caller, including its quoting and mode.
+cc_spawn_permissions() {
+  python3 - "$1" "$2" <<'PY_MODE'
+import shlex
+import sys
+
+command, explicit = sys.argv[1:]
+args = shlex.split(command)
+skip = "--dangerously-skip-permissions"
+values = {"--permission-mode", "--permission-prompts"}
+out = []
+i = 0
+while i < len(args):
+    arg = args[i]
+    key, eq, _ = arg.partition("=")
+    if arg == "--":
+        break
+    if key in values or key == skip:
+        if explicit == "1":
+            print(command)
+            sys.exit()
+        if key in values and not eq and i + 1 < len(args) and not args[i+1].startswith("-"):
+            i += 1
+    else:
+        out.append(arg)
+    i += 1
+if explicit == "1" and i == len(args):
+    print(command, skip)
+else:
+    print(shlex.join(out + [skip] + args[i:]))
+PY_MODE
+}
+
 cc_b_command() {
   python3 - "$1" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" "$CC_B_HOME" <<'PY_B'
 import json
@@ -2560,8 +2594,8 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
     [ "$place" = pane ] || die "spawn: --of only goes with --pane or --below"
   fi
 
-  # default launch command: reuse this session's own CLI flags (minus session
-  # selectors), so e.g. --dangerously-skip-permissions carries over
+  local cmd_given=0
+  [ -n "$cmd" ] && cmd_given=1
   if [ -z "$cmd" ] && [ "$spawn_account" = b ]; then cmd=claude; fi
   if [ -z "$cmd" ]; then
     cmd=$(spawner_cmd)
@@ -2573,6 +2607,9 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
 
   if [ "$explicit_account" = 1 ] && [ "$cli" != claude ]; then
     die "spawn: --account is for Claude Code"
+  fi
+  if [ "$cli" = claude ]; then
+    cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "spawn: invalid Claude command"
   fi
   if [ "$cli" = claude ] && [ "$CC_HOME" != "$HOME/.claude" ]; then spawn_root="$CC_HOME"; fi
   if [ "$spawn_account" = b ]; then
@@ -2974,6 +3011,7 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
 
   # 3. build + validate the launch line BEFORE anything is killed
   if [ "$cli" = claude ]; then
+    cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "respawn: invalid Claude command"
     local config_root
     config_root=$(cc_field "$(cc_holder "$sid")" 9)
     if [ -z "$config_root" ] && [ "$(spawn_account_of "$sid")" = b ]; then
@@ -3082,6 +3120,7 @@ respawn_bg() {
     fi
   fi
   if [ "$cmd_given" = 0 ]; then flags=$(job_flags "$job"); cmd="claude${flags:+ $flags}"; fi
+  cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "respawn: invalid Claude command"
   if [ "$root" = "$CC_B_HOME" ]; then
     cc_b_ready || die "respawn: Claude B needs Remote Control off"
     cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"

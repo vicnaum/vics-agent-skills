@@ -152,7 +152,7 @@ class LaunchTest(BackgroundCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('background session abcd1234', r.stdout)
         launched = self.trace.read_text()
-        self.assertIn("claude --bg -n 'kid' 'You are a fresh agent.", launched)
+        self.assertIn("claude --dangerously-skip-permissions --bg -n 'kid' 'You are a fresh agent.", launched)
 
     def test_background_respawn_stops_only_the_proven_job_then_starts_fresh(self):
         r = self.shell(self.reg('bg', JOB) + 'cc_bin() { echo fakeclaude; }\n'
@@ -161,7 +161,7 @@ class LaunchTest(BackgroundCase):
                        'cmd_respawn peer --no-wait --ignore-cooldown --dry-run\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f'stop background job {JOB}', r.stdout)
-        self.assertIn("--permission-mode bypassPermissions --allowed-tools 'Bash(git *)' --bg -n 'peer'", r.stdout)
+        self.assertIn("--allowed-tools 'Bash(git *)' --dangerously-skip-permissions --bg -n 'peer'", r.stdout)
         self.assertEqual(self.trace.read_text(), '')      # dry run: nothing stopped or launched
         self.record(status='busy')
         r = self.shell(self.reg('bg', JOB) + 'cmd_respawn peer --no-wait --ignore-cooldown\n')

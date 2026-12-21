@@ -108,6 +108,18 @@ class AccountBSpawn(SpawnCase):
         (self.a / "sess/hooks-settings-b.json").unlink()
         self.assertNotEqual(self.shell("cc_b_command claude").returncode, 0)
 
+    def test_permission_defaults(self):
+        for command, explicit, expected in (
+                ("claude", 0, "claude --dangerously-skip-permissions"),
+                ("claude --permission-mode auto --model opus --permission-prompts=foo", 0,
+                 "claude --model opus --dangerously-skip-permissions"),
+                ("claude --permission-prompts foo --permission-mode=auto --dangerously-skip-permissions", 0,
+                 "claude --dangerously-skip-permissions"),
+                ("claude --permission-mode plan", 1, "claude --permission-mode plan"),
+                ("claude --model opus", 1, "claude --model opus --dangerously-skip-permissions")):
+            result = self.shell(f"cc_spawn_permissions {shlex.quote(command)} {explicit}")
+            self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
     def test_worker_launch_and_record_are_scoped_to_b(self):
         (self.a / "projects").mkdir()
         (self.b / "projects").symlink_to(self.a / "projects")
@@ -121,6 +133,7 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
         command = self.trace.read_text()
         self.assertIn(f"CLAUDE_CONFIG_DIR={self.b.resolve()}", command)
         self.assertIn("--model haiku", command)
+        self.assertIn("--dangerously-skip-permissions", command)
         self.assertIn("--settings", command)
         self.assertNotIn("--remote-control", command)
         self.assertEqual((self.a / "sess/claude-accounts" / PEER).read_text().strip(), "b")
