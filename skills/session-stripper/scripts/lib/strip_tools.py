@@ -90,12 +90,14 @@ def _keep_last_lines(text, n):
 def strip_tools(session_path, dry_run=False, no_backup=False,
                 from_pos=None, to_pos=None,
                 only_inputs=False, only_results=False,
-                tool_names=None, keep_last_lines=None):
+                tool_names=None, keep_last_lines=None, *, preview_objects=None):
     """Strip tool call inputs and/or tool result outputs from a session.
 
     Returns a stats dict with counts and character savings.
     """
-    objects = load_session(session_path)
+    if preview_objects is not None and not dry_run:
+        raise ValueError("preview objects require dry run")
+    objects = load_session(session_path) if preview_objects is None else preview_objects
     uuid_index = build_uuid_index(objects)
     chain = walk_active_chain(objects, uuid_index)
 

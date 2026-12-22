@@ -137,7 +137,10 @@ def _restored_tool_records(objects, chain):
 
 def tool_outputs(session_path, min_chars):
     """List large inline text results, keyed by their matching tool call ID."""
-    objects = load_session(session_path)
+    return inline_outputs(load_session(session_path), min_chars)
+
+
+def inline_outputs(objects, min_chars):
     records = _restored_tool_records(objects, walk_active_chain(objects))
     names = _build_tool_use_id_to_name(records)
     outputs = {}

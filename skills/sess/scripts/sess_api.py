@@ -191,3 +191,12 @@ def verify(path):
     """Return normally only when the stripper verified the transcript at path."""
     if _stripper("verify", path).get("valid") is not True:
         raise RuntimeError("stripper did not verify the transcript")
+
+
+def slim_preview(path, min_chars):
+    """Get all Slim inputs from one read of the original session."""
+    data = _stripper("strip-all", path, "--new-fork", "--dry-run", "--preview-min-chars", str(min_chars))
+    if (type(data.get("tokens_saved")) is not int or not isinstance(data.get("chain"), list)
+            or ("tool_error" not in data and not isinstance(data.get("tool_lengths"), list))):
+        raise RuntimeError("stripper returned an incomplete Slim preview")
+    return data

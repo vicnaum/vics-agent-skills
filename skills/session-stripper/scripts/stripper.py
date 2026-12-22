@@ -308,6 +308,30 @@ def run_command(args):
     return result
 
 
+def _json_strip_preview(args, objects):
+    """Fresh fork preview: no calibration, temporary fork or human-only reports.
+    Each pass must count the original records. Tools edits blocks even in dry
+    runs, so run it last and discard the parsed session immediately afterwards.
+    """
+    result = {}
+    if args.preview_min_chars is not None:
+        from lib.persist_tools import inline_outputs
+        result.update(dialogue_rows(objects))
+        try:
+            result["tool_lengths"] = [len(row["text"]) for row in inline_outputs(objects, args.preview_min_chars)]
+        except Exception as exc:
+            result["tool_error"] = str(exc)
+    common = dict(dry_run=True, preview_objects=objects)
+    attachments = {} if args.keep_attachments else strip_attachments(args.session, **common)
+    common.update(from_pos=args.from_pos, to_pos=args.to_pos)
+    thinking = strip_thinking(args.session, **common)
+    tools = strip_tools(args.session, only_inputs=args.only_inputs, only_results=args.only_results,
+                        tool_names=[t.strip() for t in args.tools.split(",")] if args.tools else None,
+                        keep_last_lines=args.keep_last_lines, **common)
+    result["tokens_saved"] = sum(s.get("est_tokens_saved", 0) for s in (tools, thinking, attachments))
+    return result
+
+
 def run_json(args):
     """Use the CLI's exit status and publish one machine-readable result on stdout."""
     out, err = io.StringIO(), io.StringIO()
@@ -320,8 +344,17 @@ def run_json(args):
         try:
             if measure:
                 from lib.chain import compute_active_chain_tokens, load_session
-                before = compute_active_chain_tokens(load_session(source))
-            result.update(run_command(args) or {})
+                objects = load_session(source)
+                before = compute_active_chain_tokens(objects)
+            if args.command == "strip-all" and dry_run and args.new_fork:
+                from lib.pending import is_pending
+                if args.in_place or is_pending(Path(source)):
+                    raise ValueError("--new-fork requires a non-pending session and fork mode")
+                result.update(_json_strip_preview(args, objects))
+            else:
+                if measure:
+                    del objects
+                result.update(run_command(args) or {})
             path = str(Path(args.session).expanduser().absolute())
             result["path"] = path
             fork = getattr(args, "_fork_result", None)
@@ -553,10 +586,15 @@ def cmd_chain(args):
         results = tool_outputs(args.session, args.tool_output_min_chars)
         print(f"Large inline tool results: {len(results)}")
         return {"tool_results": results}
-    from lib.chain import load_session, walk_active_chain
+    from lib.chain import load_session
+    return dialogue_rows(load_session(args.session))
+
+
+def dialogue_rows(objects):
+    from lib.chain import walk_active_chain
     rows = []
     keys = ("type", "origin", "turnOrigin", "promptSource", "isSidechain", "isMeta", "isCompactSummary")
-    for record in walk_active_chain(load_session(args.session)):
+    for record in walk_active_chain(objects):
         row = {key: record[key] for key in keys if key in record}
         content = (record.get("message") or {}).get("content")
         if isinstance(content, list):
@@ -908,6 +946,8 @@ def main():
     p_strip_all.add_argument("--keep-attachments", action="store_true",
                              help="Don't drop superseded attachments (they are "
                                   "re-sent on every request; dropped by default)")
+    p_strip_all.add_argument("--preview-min-chars", type=int,
+                             help="Include dialogue and tool lengths in a fresh JSON dry run")
     p_strip_all.set_defaults(func=cmd_strip_all)
 
     # reset-usage — fix CC's context gauge without stripping anything
@@ -1180,6 +1220,9 @@ def main():
         parser.print_help()
         sys.exit(1)
 
+    if getattr(args, "preview_min_chars", None) is not None and not (
+            args.json_output and args.dry_run and args.new_fork):
+        parser.error("--preview-min-chars requires --json --dry-run --new-fork")
     if getattr(args, "json_output", False):
         sys.exit(run_json(args))
     run_command(args)

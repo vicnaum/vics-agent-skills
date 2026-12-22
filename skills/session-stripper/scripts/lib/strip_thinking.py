@@ -12,7 +12,7 @@ from .chain import (
 )
 
 
-def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, to_pos=None):
+def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, to_pos=None, *, preview_objects=None):
     """Remove thinking/redacted_thinking blocks from assistant messages in the active chain.
 
     Parameters:
@@ -25,7 +25,9 @@ def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, 
     Returns:
         dict with keys: thinking_cleared, messages_affected, chars_saved, est_tokens_saved.
     """
-    objects = load_session(session_path)
+    if preview_objects is not None and not dry_run:
+        raise ValueError("preview objects require dry run")
+    objects = load_session(session_path) if preview_objects is None else preview_objects
     uuid_index = build_uuid_index(objects)
     chain = walk_active_chain(objects, uuid_index)
     start, end = resolve_range(chain, from_pos, to_pos)
@@ -121,13 +123,13 @@ def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, 
                 # ("text content blocks must be non-empty").
                 if uid is not None:
                     uuids_to_drop.add(uid)
-            else:
+            elif preview_objects is None:
                 obj["message"]["content"] = new_content
 
     messages_removed = 0
     parents_rewired = 0
     messages_anchored = 0
-    if uuids_to_drop:
+    if uuids_to_drop and preview_objects is None:
         objects, messages_removed, parents_rewired, messages_anchored = \
             remove_objects_and_rewire(objects, uuids_to_drop)
 
