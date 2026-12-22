@@ -43,7 +43,9 @@ Run inside the session that needs restarting:
 
 `respawn.sh` asks `agent-chat whereami` for the calling CLI, session and pane. It uses the sibling checkout's CLI when available, so an older PATH install cannot bypass the guard. Conflicting inherited session variables are resolved through the nearest CLI ancestor; ambiguous identity refuses. The scheduler verifies the foreground session and captures its pid/birth time, tty, and parent shell pid/birth time before detaching the watcher. The resume id may differ after a fork; the identity stopped is always the original calling session.
 
-For Claude Code, the launch command is rebuilt from its exact argv (sysctl on macOS, `/proc` on Linux; `ps` joins arguments and loses quoting). Flags are preserved except session/worktree selectors: `-c/--continue`, `-r/--resume [id]`, `--from-pr [ref]`, `--session-id <id>`, `--fork-session`, `-w/--worktree [name]`/`--tmux`, `--bg`. Any prompt the CLI was launched with is dropped too; agents started by agent-chat carry their kickoff there. Then `--resume <sid>` is appended. `--cmd "claude ..."` overrides reconstruction.
+For Claude Code, the launch command is rebuilt from its exact argv (sysctl on macOS, `/proc` on Linux; `ps` joins arguments and loses quoting). Flags are preserved except session/worktree selectors: `-c/--continue`, `-r/--resume [id]`, `--from-pr [ref]`, `--session-id <id>`, `--fork-session`, `-w/--worktree [name]`/`--tmux`, `--bg`. Any prompt the CLI was launched with is dropped too; agents started by agent-chat carry their kickoff there. Then `--resume <sid>` is appended. `--cmd "claude ..."` overrides reconstruction; it must be one plain command with a real executable (no alias, no `cd x && ...`).
+
+The session comes back in the account it runs in. Its `CLAUDE_CONFIG_DIR` (or the absence of one) is checked against that account's live session record and, for a background session, its job, before anything is stopped, and is then set explicitly on the relaunch command. The pane's shell may point at another account. Each account has its own daemon, so `claude stop` and `claude attach` use the same setting.
 
 The detached watcher then:
 

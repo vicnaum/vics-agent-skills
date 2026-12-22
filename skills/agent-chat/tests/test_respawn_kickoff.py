@@ -1,5 +1,5 @@
-"""respawn.sh kickoff messages: any text must survive, any mistake must leave the
-old session running.
+"""respawn.sh: any kickoff text must survive, the session must come back in the
+account (CLAUDE_CONFIG_DIR) it ran in, any mistake must leave it running.
 
 The real respawn.sh and watcher run end to end against stubs: a fake agent-chat,
 a fake `claude` that records its arguments, a private tmux server, and a fake
@@ -56,11 +56,15 @@ sys.exit(0 if cmd in ('_screen', '_job-flags') else 1)
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys
 home = pathlib.Path(os.environ['HOME']); state = pathlib.Path(os.environ['STATE'])
+root = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or home/'.claude')     # like the real CLI
 if sys.argv[1:2] == ['stop']:
+    if not (root/'jobs/f7e9d242/state.json').exists(): sys.exit('No job matching f7e9d242')
     state.write_text('shell')
-    with open(home/'.claude/daemon.log', 'a') as f: f.write('bg settled f7e9d242 (killed)\n')
+    with open(root/'daemon.log', 'a') as f: f.write('bg settled f7e9d242 (killed)\n')
 else:
     (home/'argv.json').write_text(json.dumps(sys.argv[1:]))
+    (home/'env.json').write_text(json.dumps(dict(os.environ)))
+    (root/'sessions/99999992.json').write_text('{}')
     state.write_text('new')
 '''
 OLD_CLI = '#!/bin/sh\nread -r line\necho "$line" > "$HOME/quit"\necho shell > "$STATE"\n'
@@ -71,20 +75,31 @@ if sys.argv[3] != '\r':
     line.write_text(sys.argv[3])
     with open(home/'typed', 'a') as f: f.write(sys.argv[3] + '\n')
 elif line.read_text() == '/exit': state.write_text('shell')
-else: subprocess.run([os.environ['PANE_SHELL'], '-c', line.read_text()])
+else:
+    env = dict(os.environ); env.pop('CLAUDE_CONFIG_DIR', None)      # a pane has its own environment
+    if os.environ['PANE_CONFIG']: env['CLAUDE_CONFIG_DIR'] = os.environ['PANE_CONFIG']
+    subprocess.run([os.environ['PANE_SHELL'], '-c', line.read_text()], env=env)
 print('ok')
 '''
 
 
 class Fixture(unittest.TestCase):
     backend = 'bg'
+    account = 'a'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='respawn kickoff ')   # a space in every path
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.state = self.home/'state'; self.state.write_text('old')
-        (self.home/'.claude').mkdir(); (self.home/'.claude/daemon.log').touch()
+        self.roots = {'a': self.home/'.claude', 'b': self.home/'.claude-b'}
+        for root in self.roots.values():
+            (root/'sessions').mkdir(parents=True); (root/'jobs').mkdir(); (root/'daemon.log').touch()
+        self.root = self.roots[self.account]
+        self.record = self.root/'sessions/99999991.json'
+        self.record.write_text(json.dumps({'pid': 99999991, 'sessionId': SID, 'jobId': JOB}))
+        self.job = self.root/'jobs'/JOB/'state.json'
+        self.job.parent.mkdir(); self.job.write_text(json.dumps({'sessionId': SID}))
         self.log = self.home/'.claude/respawn/respawn.log'
         self.scripts = self.home/'skills/respawn/scripts'
         shutil.copytree(SCRIPTS, self.scripts)
@@ -99,7 +114,15 @@ class Fixture(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE', 'TMUX', 'CODEX', 'ITERM'))}
         self.env.update(HOME=str(self.home), STATE=str(self.state), TEST_SID=SID, BACKEND=self.backend,
                         ADDR=JOB, TEST_CWD=str(self.home), PANE_SHELL='/bin/bash',
-                        PATH=f"{self.bin}:{os.environ['PATH']}")
+                        PATH=f"{self.bin}:{os.environ['PATH']}",
+                        # what a session's own shell carries: its identity and user settings
+                        CLAUDE_CODE_SESSION_ID=SID, CLAUDE_JOB_DIR='/old/job', CLAUDE_CODE_MESSAGING_SOCKET='/old.sock',
+                        CLAUDE_CODE_USER_SETTING='kept')
+        # the pane's shell points at the OTHER account, so nothing passes by luck
+        self.env['PANE_CONFIG'] = '' if self.account == 'b' else str(self.roots['b'])
+        if self.account == 'b': self.env['CLAUDE_CONFIG_DIR'] = str(self.root)
+        self.pane_env = {k: v for k, v in self.env.items() if not k.startswith('CLAUDE')}
+        if self.env['PANE_CONFIG']: self.pane_env['CLAUDE_CONFIG_DIR'] = self.env['PANE_CONFIG']
 
     def tool(self, path, body):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +148,10 @@ class Fixture(unittest.TestCase):
         argv = json.loads((self.home/'argv.json').read_text())
         prompt = argv[-1]
         self.assertEqual(argv[-3:-1], ['--resume', SID])
+        env = json.loads((self.home/'env.json').read_text())
+        self.assertEqual(env.get('CLAUDE_CONFIG_DIR'), str(self.root) if self.account == 'b' else None)
+        for k in ('CLAUDE_CODE_SESSION_ID', 'CLAUDE_JOB_DIR', 'CLAUDE_CODE_MESSAGING_SOCKET'): self.assertNotIn(k, env)
+        if self.backend == 'bg': self.assertEqual(env['CLAUDE_CODE_USER_SETTING'], 'kept')
         m = re.search(r'[Rr]ead the file (/.*/\.claude/respawn/kickoff/\S+) and continue from there\.$', prompt)
         self.assertTrue(m, prompt)
         self.assertTrue(prompt.startswith('[respawn] ') and prompt.isascii() and '\n' not in prompt, prompt)
@@ -203,6 +230,40 @@ class BackgroundTest(DeliveryCases, Fixture):
         self.assertEqual(self.state.read_text(), 'old')
         self.assertFalse(self.log.exists())                  # no watcher was ever started
 
+    def test_wrong_account_is_refused_before_anything_stops(self):
+        other = self.env.copy()
+        if self.account == 'b': other.pop('CLAUDE_CONFIG_DIR')
+        else: other['CLAUDE_CONFIG_DIR'] = str(self.roots['b'])
+        mine = self.env
+        for dry in ([], ['--dry-run']):
+            self.env = other
+            r = self.respawn(*dry)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('is not running in the account', r.stderr)
+        self.env = {**mine, 'CLAUDE_CONFIG_DIR': 'relative/dir'}
+        self.assertIn('absolute path', self.respawn().stderr)
+        self.env = mine
+        self.job.unlink()
+        r = self.respawn()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f'job {JOB} not found in the account', r.stderr)
+        self.assertEqual(self.state.read_text(), 'old')
+        self.assertFalse(self.log.exists())
+
+    def test_job_lost_during_grace_leaves_the_session_running(self):
+        r = self.respawn('--grace', '2')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.job.unlink()
+        self.assertIn('session left running', self.wait_log('ABORT'))
+        self.assertEqual(self.state.read_text(), 'old')
+
+    def test_command_that_cannot_carry_the_account_is_refused(self):
+        for cmd, error in (('cd /tmp && claude', 'one plain command'), ('myalias --model x', 'command not found')):
+            r = self.respawn('--cmd', cmd)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(error, r.stderr)
+        self.assertEqual(self.state.read_text(), 'old')
+
     def test_kickoff_file_lost_during_grace_leaves_the_session_running(self):
         r = self.respawn('--grace', '2', '--prompt', 'x')
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -245,7 +306,7 @@ class TmuxTest(DeliveryCases, Fixture):
         socket = f'respawn-test-{os.getpid()}-{time.time_ns()}'
         self.tool(self.bin/'tmux', f'#!/bin/sh\nexec {real} -L {socket} -f /dev/null "$@"\n')
         def tmux(*a):
-            return subprocess.run([str(self.bin/'tmux'), *a], env=self.env, cwd=self.home, text=True,
+            return subprocess.run([str(self.bin/'tmux'), *a], env=self.pane_env, cwd=self.home, text=True,
                                   capture_output=True, timeout=15)
         self.addCleanup(tmux, 'kill-server')
         r = tmux('new-session', '-d', '-P', '-F', '#{pane_id}', '-x', '100', self.shell)
@@ -261,6 +322,38 @@ class TmuxTest(DeliveryCases, Fixture):
 @unittest.skipUnless(shutil.which('tmux') and Path('/bin/zsh').exists(), 'requires tmux and zsh')
 class TmuxZshTest(TmuxTest):
     shell = '/bin/zsh -f'
+
+
+class BackgroundAccountBTest(BackgroundTest):
+    account = 'b'
+
+    def test_attached_terminal_is_reattached_in_the_same_account(self):
+        self.tool(self.bin/'ps', '#!/bin/sh\ncase "$*" in *-axo*) '
+                                 f'echo "99999994 99999995 ttys999 claude attach {JOB}";; *) echo zsh;; esac\n')
+        ac = self.home/'skills/agent-chat/scripts/agent-chat'
+        ac.write_text(FAKE_AC.replace("if cmd == '_launch-cmd'", "if cmd == '_term-by-tty': out('iterm PANE')\n"
+                      "if cmd == '_process-token' and args[0] == '99999995': out('90')\n"
+                      "if cmd == '_shell-proof': sys.exit(0)\nif cmd == '_launch-cmd'")
+                      .replace("if cmd == '_shell-proof': sys.exit(0 if state == 'shell' else 1)\n", ''))
+        self.assertEqual(self.respawn('--prompt', 'x').returncode, 0)
+        self.wait_log('re-attached', 'ABORT')
+        typed = (self.home/'typed').read_text()
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.root}", typed)
+        self.assertTrue(typed.endswith(f'claude attach {JOB}\n'), typed)
+
+
+class ItermAccountBTest(ItermTest):
+    account = 'b'
+
+    def test_provider_login_from_the_pane_does_not_replace_the_account(self):
+        r = self.respawn('--prompt', 'x')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_delivered('x')
+        self.assertIn('-u ANTHROPIC_API_KEY', (self.home/'typed').read_text())
+
+
+class TmuxAccountBTest(TmuxTest):
+    account = 'b'
 
 
 if __name__ == '__main__':

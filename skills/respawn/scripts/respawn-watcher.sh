@@ -4,6 +4,7 @@
 # discover and quit an arbitrary CLI in the saved pane.
 # args: backend addr resume-sid relaunch kickoff grace exit-wait dry cli swap stripper
 #       original-sid tty cli-pid cli-birth shell-pid shell-birth agent-chat-path [kickoff-file]
+#       [config-dir (empty: default account) launch-env-prefix]
 # kickoff is a short prompt; a user message is only in kickoff-file, never in an argument.
 # Backend "bg" is a Claude Code background session (addr = its job id): there is
 # no pane and no shell, so tty/shell are "-" and the daemon stops and resumes it.
@@ -13,6 +14,7 @@ LOG="$BASE/respawn.log"
 TB="$1"; TA="$2"; SID="$3"; RELAUNCH="$4"; KICKOFF="$5"; GRACE="$6"; WAIT_EXIT="$7"; DRY="$8"; CLI="$9"
 SWAP="${10}"; STRIPPER="${11}"; ORIGIN_SID="${12}"; TTY_PATH="${13}"; PID="${14}"; BIRTH="${15}"
 SHELL_PID="${16}"; SHELL_BIRTH="${17}"; AC="${18}"; KICKFILE="${19:-}"
+CONFIG_DIR="${20:-}"; LAUNCH_ENV="${21:-}"; ACCOUNT="${CONFIG_DIR:-$HOME/.claude}"
 mkdir -p "$BASE"
 log() { echo "[$(date '+%F %T')] [$SID] $*" >> "$LOG"; }
 abort() { log "ABORT: $*"; exit 1; }
@@ -20,9 +22,22 @@ sq() { local s="$1" q="'"; s=${s//$q/$q\\$q$q}; printf '%s%s%s' "$q" "$s" "$q"; 
 [ -x "$AC" ] || abort "verified agent-chat helper is unavailable"
 EXPECTED="$TTY_PATH $PID $BIRTH $SHELL_PID $SHELL_BIRTH"
 # This watcher was started by one of the session's own tool commands: what it
-# launches must not inherit that session's identity (CLAUDE_CODE_SESSION_ID,
-# CLAUDE_JOB_DIR, its inbox socket ...). Typed relaunches use the pane's shell.
-for _v in $(env | sed -n 's/^\(CLAUDE[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
+# launches must not inherit that session's identity. These are the variables the
+# CLI adds for its child shells or its background worker (measured by comparing
+# both environments, Dec 2026). Everything else, such as the user's own
+# CLAUDE_CODE_* settings, stays. Typed relaunches use the pane's shell.
+for _v in $(env | sed -n 's/^\(CLAUDE[A-Za-z0-9_]*\)=.*/\1/p'); do
+  case "$_v" in
+    CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_JOB_DIR|CLAUDE_ENV_FILE|CLAUDE_PROJECT_DIR|CLAUDE_BG_*|\
+    CLAUDE_CODE_SESSION_*|CLAUDE_CODE_CHILD_*|CLAUDE_CODE_MESSAGING_*|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_EXECPATH|\
+    CLAUDE_CODE_HOST_*|CLAUDE_CODE_PLUGIN_DIRS|CLAUDE_CODE_STARTER_*|CLAUDE_CODE_OWN_RESTART) unset "$_v";;
+  esac
+done
+# The account is the scheduler's proved value, for every claude call below.
+if [ -n "$CONFIG_DIR" ]; then export CLAUDE_CONFIG_DIR="$CONFIG_DIR"; else unset CLAUDE_CONFIG_DIR; fi
+warn_account() { # new-pid - the resumed session must be recorded in the same account
+  [ -z "$LAUNCH_ENV" ] || [ -f "$ACCOUNT/sessions/$1.json" ] || log "WARN: pid $1 has no record in the account $ACCOUNT - check which account it runs in"
+}
 
 same_process() { [ "$("$AC" _process-token "$PID" 2>/dev/null)" = "$BIRTH" ]; }
 prove_session() { [ "$("$AC" _session-proof "$CLI" "$ORIGIN_SID" "$TB" "$TA" 2>/dev/null)" = "$EXPECTED" ]; }
@@ -146,7 +161,7 @@ reattach() { # only into the original shell, at its prompt, once the old client 
     while [ "$i" -lt 10 ] && [ "$("$AC" _process-token "$cpid" 2>/dev/null)" = "$cbirth" ]; do sleep 1; i=$((i + 1)); done
     if [ "$("$AC" _process-token "$cpid" 2>/dev/null)" = "$cbirth" ]; then log "re-attach: client $cpid in $tb $ta still running — left alone"; continue; fi
     "$AC" _shell-proof "$tb" "$ta" "$tty" "$spid" "$sbirth" || { log "re-attach: $tb $ta isn't back at its shell prompt — left alone"; continue; }
-    pane_text "$tb" "$ta" "claude attach $TA" || { log "re-attach: typing into $tb $ta failed"; continue; }
+    pane_text "$tb" "$ta" "${LAUNCH_ENV}claude attach $TA" || { log "re-attach: typing into $tb $ta failed"; continue; }
     sleep 1
     "$AC" _shell-proof "$tb" "$ta" "$tty" "$spid" "$sbirth" || { log "re-attach: $tb $ta changed before Enter — line left unsubmitted"; continue; }
     pane_key "$tb" "$ta" enter && log "re-attached $tb $ta ($tty)"
@@ -169,7 +184,7 @@ respawn_bg() {
   if same_process; then
     find_attached
     prove_bg || abort "ownership changed before stop"
-    local dlog="$HOME/.claude/daemon.log" off
+    local dlog="$ACCOUNT/daemon.log" off
     off=$(wc -c < "$dlog" 2>/dev/null | tr -d ' '); off=${off:-0}
     "$(command -v claude || echo "$HOME/.local/bin/claude")" stop "$TA" >> "$LOG" 2>&1 || abort "claude stop $TA failed"
     log "stopped background job $TA (pid $PID)"
@@ -196,7 +211,7 @@ respawn_bg() {
   out=$(/bin/sh -c "$RELAUNCH${KICKOFF:+ $(sq "$KICKOFF")}" 2>&1 </dev/null) || { printf '%s\n' "$out" >> "$LOG"; abort "relaunch failed: $RELAUNCH"; }
   printf '%s\n' "$out" >> "$LOG"
   case "$out" in *"started a copy"*|*"started a restricted copy"*)
-    abort "the daemon started a COPY instead of resuming $SID (see above) — the original is stopped with the swap applied; resume it: claude attach $TA";;
+    abort "the daemon started a COPY instead of resuming $SID (see above) — the original is stopped with the swap applied; resume it: ${LAUNCH_ENV}claude attach $TA";;
   esac
   deadline=$((SECONDS + 60))
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -205,6 +220,7 @@ respawn_bg() {
       read -r npid nbirth nkind njob _ <<< "$new"
       if [ "$npid $nbirth" != "$PID $BIRTH" ]; then
         [ "$SID" != "$ORIGIN_SID" ] || [ "$njob" = "$TA" ] || log "WARN: resumed as job $njob, not $TA (a copy?)"
+        warn_account "$npid"
         log "done: resumed session $SID in the background (job $njob, pid $npid); kickoff supplied on command line"
         reattach
         exit 0
@@ -240,6 +256,9 @@ trap 'exit 1' HUP INT TERM
 [ -z "$KICKFILE" ] || [ -r "$KICKFILE" ] || abort "kickoff file is missing or unreadable, session left running: $KICKFILE"
 printf '%s\n' "$RELAUNCH${KICKOFF:+ $(sq "$KICKOFF")}" | /bin/bash -n 2>/dev/null \
   || abort "relaunch command is not valid shell syntax, session left running: $RELAUNCH"
+
+[ "$TB" != bg ] || [ -z "$LAUNCH_ENV" ] || [ -f "$ACCOUNT/jobs/$TA/state.json" ] \
+  || abort "background job $TA not found in the account $ACCOUNT, session left running"
 
 [ "$TB" != bg ] || respawn_bg
 
@@ -284,6 +303,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     read -r newtty newpid newbirth newparent newpb <<< "$NEW_PROOF"
     if [ "$newtty" = "$TTY_PATH" ] && [ "$newparent $newpb" = "$SHELL_PID $SHELL_BIRTH" ] \
        && [ "$newpid $newbirth" != "$PID $BIRTH" ]; then
+      [ "$CLI" != claude ] || warn_account "$newpid"
       log "done: resumed session $SID, pid $newpid; kickoff supplied on command line"
       exit 0
     fi

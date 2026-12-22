@@ -43,6 +43,9 @@
 #   instead of resuming in place), --bg; and any prompt it was launched with.
 # A background session is resumed with `claude --bg --resume <id>`: the daemon
 # wakes the same job with its saved options.
+# The session comes back in the account it runs in: its CLAUDE_CONFIG_DIR (or its
+# absence) is proved against that account's live records and set explicitly on
+# the relaunch command, whatever the pane's shell or the watcher has.
 # Watcher log: ~/.claude/respawn/respawn.log
 
 set -u
@@ -117,6 +120,52 @@ else
   esac
 fi
 
+# Claude Code keeps sessions and background jobs per config dir (= account). This
+# script runs inside the session, so it has the session's own value; prove it.
+CONFIG_DIR="" LAUNCH_ENV=""
+if [ "$CLI" = claude ]; then
+  CONFIG_DIR="${CLAUDE_CONFIG_DIR:-}"
+  case "$CONFIG_DIR" in
+    ''|/*) [[ "$CONFIG_DIR" != *[[:cntrl:]]* ]] || die "CLAUDE_CONFIG_DIR contains control characters";;
+    *) die "CLAUDE_CONFIG_DIR must be an absolute path, got: $CONFIG_DIR";;
+  esac
+  ACCOUNT="${CONFIG_DIR:-$HOME/.claude}"
+  grep -Eqs "\"sessionId\"[[:space:]]*:[[:space:]]*\"$ORIGIN_SID\"" "$ACCOUNT/sessions/$CLI_PID.json" \
+    || die "session $ORIGIN_SID (pid $CLI_PID) is not running in the account $ACCOUNT, nothing scheduled (check CLAUDE_CONFIG_DIR)"
+  [ "$TB" != bg ] || [ -f "$ACCOUNT/jobs/$JOB/state.json" ] \
+    || die "background job $JOB not found in the account $ACCOUNT, nothing scheduled"
+  if [ -n "$CONFIG_DIR" ]; then
+    LAUNCH_ENV="/usr/bin/env"
+    # A provider login exported by the pane's shell would replace the account's
+    # own login: drop each one this session doesn't have either.
+    for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_PROFILE \
+             CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+      [ -n "${!v:-}" ] || LAUNCH_ENV="$LAUNCH_ENV -u $v"
+    done
+    [ -z "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" ] \
+      || LAUNCH_ENV="$LAUNCH_ENV $(sq "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")"
+    LAUNCH_ENV="$LAUNCH_ENV $(sq "CLAUDE_CONFIG_DIR=$CONFIG_DIR") "
+  else
+    LAUNCH_ENV="/usr/bin/env -u CLAUDE_CONFIG_DIR "
+  fi
+fi
+
+# `env` carries the account to one real executable, not to an alias or `cd x && y`.
+check_command() {
+  python3 - "$1" <<'PY'
+import os, re, shlex, shutil, sys
+lex = shlex.shlex(sys.argv[1], posix=True, punctuation_chars=True)
+lex.whitespace_split, lex.commenters = True, ''
+try: words = list(lex)
+except ValueError: sys.exit(0)                 # unbalanced quotes: the syntax check reports it
+if any(re.fullmatch(r'[;&|()]+', w) for w in words):
+    sys.exit('the relaunch command must be one plain command (no && ; | or parentheses)')
+while words and re.match(r'[A-Za-z_]\w*=', words[0]): words.pop(0)
+if not words or not shutil.which(os.path.expanduser(words[0])):
+    sys.exit(f'command not found (aliases do not work here): {words[0] if words else "(empty)"}')
+PY
+}
+
 # --swap: validate up front so a typo dies HERE, not in the detached watcher.
 STRIPPER=""
 if [ -n "$SWAP" ]; then
@@ -153,12 +202,12 @@ elif [ "$TB" = bg ]; then
   if [ -n "$CMD" ]; then BASE_CMD="$CMD"
   elif [ "$SID" = "$ORIGIN_SID" ]; then BASE_CMD="claude"
   else FLAGS=$("$AC" _job-flags "$JOB"); BASE_CMD="claude${FLAGS:+ $FLAGS}"; fi
-  RELAUNCH="cd $(sq "$BG_CWD") && $BASE_CMD --bg --resume $SID"
-elif [ -n "$CMD" ]; then
-  RELAUNCH="$CMD --resume $SID"
+  RELAUNCH="cd $(sq "$BG_CWD") && $LAUNCH_ENV$BASE_CMD --bg --resume $SID"
 else
-  RELAUNCH="$("$AC" _launch-cmd "$CLI_PID" resume 2>/dev/null || echo claude) --resume $SID"
+  BASE_CMD="${CMD:-$("$AC" _launch-cmd "$CLI_PID" resume 2>/dev/null || echo claude)}"
+  RELAUNCH="$LAUNCH_ENV$BASE_CMD --resume $SID"
 fi
+[ "$CLI" != claude ] || check_command "$BASE_CMD" || die "nothing scheduled"
 
 if [ -n "$NOKICK" ]; then
   KICKOFF=""   # --no-prompt: resume without a kickoff message
@@ -203,13 +252,14 @@ if [ -n "$DRY" ]; then
     echo "DRY RUN: verified $CLI session $ORIGIN_SID on $TB $TA ($TTY_PATH), pid $CLI_PID born $CLI_BIRTH, shell $SHELL_PID born $SHELL_BIRTH."
     echo "Would resume: $RELAUNCH (kickoff passed as a command-line argument)."
   fi
+  [ "$CLI" != claude ] || echo "Account: $ACCOUNT"
   [ -z "$KICKOFF" ] || echo "Kickoff: $KICKOFF"
   [ -z "$KICKFILE" ] || echo "The kickoff message is valid and would be copied to that file (none written in a dry run)."
   [ -z "$SWAP" ] || echo "Would apply after exit: $SWAP"
   exit 0
 fi
 
-nohup "$SCRIPT_DIR/respawn-watcher.sh" "$TB" "$TA" "$SID" "$RELAUNCH" "$KICKOFF" "$GRACE" "$WAIT_EXIT" "$DRY" "$CLI" "$SWAP" "$STRIPPER" "$ORIGIN_SID" "$TTY_PATH" "$CLI_PID" "$CLI_BIRTH" "$SHELL_PID" "$SHELL_BIRTH" "$AC" "$KICKFILE" \
+nohup "$SCRIPT_DIR/respawn-watcher.sh" "$TB" "$TA" "$SID" "$RELAUNCH" "$KICKOFF" "$GRACE" "$WAIT_EXIT" "$DRY" "$CLI" "$SWAP" "$STRIPPER" "$ORIGIN_SID" "$TTY_PATH" "$CLI_PID" "$CLI_BIRTH" "$SHELL_PID" "$SHELL_BIRTH" "$AC" "$KICKFILE" "$CONFIG_DIR" "$LAUNCH_ENV" \
   >> "$BASE/respawn.log" 2>&1 &
 disown
 
