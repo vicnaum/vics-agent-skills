@@ -14,6 +14,8 @@ Restarts the calling Claude Code or Codex CLI in its verified iTerm2 session or 
 
 ## Workflow (context nearly full)
 
+> **If sess is running, slim through it.** `sess slim me` (your own session) or `sess slim <agent-name|session-id>` (another one) does the whole job in one place: it waits until the session is idle (your own session: after this turn ends), stops it and checks the old process is gone, forks it smaller, resumes the fork in the same account, and moves the agent-chat name, workers and keep-warm. The new copy gets one message to continue, and sess shows a "slimmed by" divider. Options: `--mode strip|offload|distill|smart`, `--keep N`, `--by <your name>`. Exit code 3 means sess isn't running here: then do it by hand as below. Never slim a session by hand while sess is running: two slims of one session leave two live copies that fight over its agent-chat name.
+
 Run inside the session that needs restarting:
 
 1. **Strip first** — use the `session-stripper` skill. Its mutating commands write a fork by default: a NEW session id, printed as `Resume it: claude -r <new-session-id>`. The live file is never touched, so stripping your own running session is safe. Note the new id for step 2. (With `--in-place` the stripper instead writes `<session>.jsonl.pending` and keeps the id; that copy needs `--swap`.)

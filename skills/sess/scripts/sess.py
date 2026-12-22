@@ -16,6 +16,13 @@ park <session> [--notes | --no-notes] [--force] [--dry-run]
   4. records the branch as parked, with the notes in ~/.claude/sess/state.json
   Resume later: claude -r <fork-id>   (in its project folder; sess prints it)
 
+slim <session>|me [--mode strip|offload|distill|smart] [--keep N] [--by <name>] [--wait|--no-wait]
+  Asks the running sess web app to slim a session the way its Slim button does: when the session is idle (a busy
+  one is queued until its turn ends; `me` always runs after the current turn), stop it and verify it's gone, fork
+  it smaller, resume the fork in the same account, and move its agent-chat name, workers and keep-warm. The new copy
+  gets one message to continue. Waits for the result when the target is idle; else prints a request id:
+  sess slim --status <id> | --cancel <id>.  Exit 3: sess isn't running, so slim by hand (session-stripper + respawn).
+
 state <session> active|parked|done      set a state by hand
 done <session>                          archive the branch
 ls [--all]                              sessions with state, liveness, context and cache
@@ -319,6 +326,126 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
     print(f"  {stopped}; parked.\n  resume: {how}")
 
 
+# ---------- slim through sess ----------
+
+SLIM_USAGE = ("usage: sess slim <agent-name|session-id|title|me> [--mode strip|offload|distill|smart] [--keep N] "
+              "[--by <your name>] [--wait|--no-wait]\n       sess slim --status <id> | --cancel <id>")
+NOT_RUNNING = 3      # exit code: sess isn't running here, so slim by hand (session-stripper + respawn)
+
+
+class SessDown(Exception):
+    pass
+
+
+def sess_call(path, body, timeout=30):
+    """POST to the local sess web app with its per-launch token. Raises SessDown fast when it isn't running."""
+    import urllib.error
+    import urllib.request
+    try:
+        conf = json.loads((Path(SESS_DIR) / "web.json").read_text())
+        port, token, pid = int(conf["port"]), str(conf["token"]), int(conf["pid"])
+        os.kill(pid, 0)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SessDown("sess is not running") from e
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "X-Sess-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read() or b"{}")
+        except ValueError:
+            detail = {}
+        if e.code == 404:
+            raise SessDown("this sess has no agent slim yet (update sess)") from e
+        raise ValueError(detail.get("error") or f"sess answered {e.code}") from e
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (ConnectionRefusedError, FileNotFoundError)):
+            raise SessDown(f"sess does not answer on port {port}") from e
+        raise ValueError(f"sess did not answer ({e.reason}). The request may still be queued: check sess in a "
+                         f"moment, and do not slim by hand meanwhile") from e
+    except ConnectionRefusedError as e:
+        raise SessDown(f"sess does not answer on port {port}") from e
+    except (TimeoutError, OSError) as e:
+        raise ValueError(f"sess did not answer within {timeout} s ({e}). The request may still be queued: check "
+                         f"sess in a moment, and do not slim by hand meanwhile") from e
+
+
+def slim_line(entry):
+    if entry["state"] == "done":
+        return (f"slimmed {entry['sid'][:8]} -> {entry['fork']} ({entry['before'] // 1000}k -> "
+                f"~{entry['after'] // 1000}k); the new copy was told to continue")
+    if entry["state"] == "failed":
+        return f"slim failed: {entry.get('error')}" + (f" (fork {entry['fork']})" if entry.get("fork") else "")
+    if entry["state"] == "cancelled":
+        return "slim cancelled"
+    return f"slim {entry['state']}" + (f": {entry['reason']}" if entry.get("reason") else "")
+
+
+def cmd_slim(args):
+    opts, rest = {}, []
+    it = iter(args)
+    for a in it:
+        if a in ("--mode", "--keep", "--by", "--status", "--cancel"):
+            opts[a] = next(it, None)
+            if opts[a] is None:
+                sys.exit(SLIM_USAGE)
+        elif a in ("--wait", "--no-wait"):
+            opts[a] = True
+        elif a.startswith("--"):
+            sys.exit(SLIM_USAGE)
+        else:
+            rest.append(a)
+    try:
+        if opts.get("--status") or opts.get("--cancel"):
+            path = "/agent/slim-status" if opts.get("--status") else "/agent/slim-cancel"
+            entry = sess_call(path, {"id": opts.get("--status") or opts.get("--cancel")})
+            print(slim_line(entry))
+            sys.exit(1 if entry["state"] == "failed" else 0)
+        if len(rest) != 1:
+            sys.exit(SLIM_USAGE)
+        caller = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        target = rest[0]
+        if target == "me":
+            if not caller:
+                sys.exit("sess: `sess slim me` runs inside a Claude Code session (CLAUDE_CODE_SESSION_ID is unset)")
+            target = caller
+        try:
+            keep = int(opts.get("--keep") or 10)
+        except ValueError:
+            sys.exit(SLIM_USAGE)
+        by = opts.get("--by") or (ka.agent_name(caller) if caller else None) or (caller[:8] if caller else "the user")
+        entry = sess_call("/agent/slim", {"target": target, "mode": opts.get("--mode") or "strip", "keep": keep,
+                                          "by": by, "caller": caller})
+        who = entry.get("agent") or entry.get("title") or entry["sid"][:8]
+        if entry["self"]:
+            if opts.get("--wait"):
+                print("sess: not waiting for your own slim: it runs after this turn ends", file=sys.stderr)
+            print(f"sess: queued (id {entry['id']}): this session is slimmed as soon as this turn ends. "
+                  f"End your turn now; the slimmed copy gets a message to continue.")
+            return
+        wait = opts.get("--wait") or (entry.get("ready") and not opts.get("--no-wait"))
+        if not wait:
+            print(f"sess: queued a {entry['mode']} slim of {who} (id {entry['id']}): it runs when its turn ends "
+                  f"and any dialog is answered. Check: sess slim --status {entry['id']}")
+            return
+        print(f"sess: slimming {who} ...", flush=True)
+        deadline = time.time() + 15 * 60
+        while time.time() < deadline:
+            time.sleep(2)
+            entry = sess_call("/agent/slim-status", {"id": entry["id"]})
+            if entry["state"] not in ("waiting", "running"):
+                print("sess: " + slim_line(entry))
+                sys.exit(1 if entry["state"] == "failed" else 0)
+        print(f"sess: still {slim_line(entry)}; it stays queued. Check: sess slim --status {entry['id']}")
+    except SessDown as e:
+        print(f"sess: {e}. Slim by hand instead (session-stripper, then respawn).", file=sys.stderr)
+        sys.exit(NOT_RUNNING)
+    except ValueError as e:
+        sys.exit(f"sess: {e}")
+
+
 # ---------- the rest ----------
 
 def cmd_state(args):
@@ -389,7 +516,7 @@ def main():
         print(__doc__)
         return
     cmd, args = sys.argv[1], sys.argv[2:]
-    {"park": cmd_park, "state": cmd_state, "done": cmd_done, "card": cmd_card, "ls": cmd_ls}.get(
+    {"park": cmd_park, "slim": cmd_slim, "state": cmd_state, "done": cmd_done, "card": cmd_card, "ls": cmd_ls}.get(
         cmd, lambda a: sys.exit(f"sess: unknown command {cmd}"))(args)
 
 

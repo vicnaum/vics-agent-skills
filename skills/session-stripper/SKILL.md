@@ -67,6 +67,8 @@ python3 stripper.py apply     <session.jsonl>              # the one write to th
 
 ## Restarting into the stripped session (respawn)
 
+> **If sess is running, slim through it.** `sess slim me` (your own session) or `sess slim <agent-name|session-id>` (another one) does the whole job in one place: it waits until the session is idle (your own session: after this turn ends), stops it and checks the old process is gone, forks it smaller, resumes the fork in the same account, and moves the agent-chat name, workers and keep-warm. The new copy gets one message to continue, and sess shows a "slimmed by" divider. Options: `--mode strip|offload|distill|smart`, `--keep N`, `--by <your name>`. Exit code 3 means sess isn't running here: then do it by hand as below. Never slim a session by hand while sess is running: two slims of one session leave two live copies that fight over its agent-chat name.
+
 The running CLI keeps its pre-strip context until it restarts into the stripped file. The **`respawn` skill** quits the CLI and relaunches it for a session stripping itself:
 
 - **Fork (default):** `respawn.sh <newSessionId>`. Nothing to swap.

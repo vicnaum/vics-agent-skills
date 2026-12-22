@@ -78,6 +78,18 @@ Resume with the command printed by sess. If the agent-chat `SessionStart` hook v
 ## When YOU receive a `[sess park]` message
 Write the PARK NOTES exactly in the requested shape, as your reply. No tools, no advisor, no subagents. Then stop. Be concrete: numbers, IDs, file paths with lines, URLs, and the commands that re-create what only lived in tool output. Everything not written there is still in the original transcript, but nobody will read it unless the notes point to it.
 
+## slim: smaller copy of a running session, done by sess
+```
+sess slim <agent-name|session-id|title|me> [--mode strip|offload|distill|smart] [--keep N] [--by <your name>] [--wait|--no-wait]
+sess slim --status <id>      sess slim --cancel <id>
+```
+The agent-facing Slim button. Use it, not a hand-made strip and `claude --bg --resume`, whenever sess is running.
+- **When:** at once if the session is idle; a busy one is queued and slimmed as soon as its turn ends and any dialog is answered. Queued messages to it go first. Background work still running keeps it waiting (a stop would kill it). `me` (your own session, from `CLAUDE_CODE_SESSION_ID`) always runs after the current turn: end your turn right after the command.
+- **What:** the same procedure as Slim: stop the old process and verify it is gone, fork it smaller (default `strip`, keep 10 prompts), resume the fork as a background job in the same account (A/B), and move the agent-chat name, workers, keep-warm and holds to it. Never two live copies.
+- **After:** the new copy gets one message: it was slimmed by `--by` (default: your agent-chat name), and to continue where it was. sess shows it as a quiet "slimmed by <name> · <before>k → <after>k" divider.
+- **Output:** for an idle target it waits and prints the new session id; otherwise a request id for `--status`. Only background sessions: a terminal session is refused.
+- **Exit 3:** sess isn't running (or doesn't answer). Fall back to the session-stripper and respawn skills.
+
 ## Other commands
 ```
 sess ls [--all]                     state · status · context · cache · title · id · folder
