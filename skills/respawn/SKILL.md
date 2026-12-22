@@ -7,6 +7,11 @@ description: "Restart the current Claude Code or Codex CLI in its own terminal (
 
 Restarts the calling Claude Code or Codex CLI in its verified iTerm2 session or tmux pane, or the calling Claude Code background session through its daemon, and resumes a session. Requires the companion `agent-chat` skill/CLI, which provides the shared identity and terminal ownership checks. Companion to `session-stripper`: a CLI restart loads the stripped transcript as smaller context.
 
+> **WARNING: never hand-quote a long kickoff message.** Your own shell parses the command before `respawn.sh` sees it: one apostrophe or quotation mark can end the quoting (nothing gets scheduled), and backticks or `$` in double quotes run or vanish silently.
+> - Keep kickoff messages short. Put anything longer, or with quotes, backticks, `$` or line breaks, in a file (use your file-writing tool, not `echo`) and pass `--prompt-file FILE`.
+> - Never hand-build a quoted `claude ... '<message>'` command, and never kill and relaunch the CLI yourself.
+> - Only end the turn after the output says `Respawn scheduled`. On an error nothing was stopped: fix it and run it again.
+
 ## Workflow (context nearly full)
 
 Run inside the session that needs restarting:
@@ -18,11 +23,21 @@ Run inside the session that needs restarting:
 <skill-dir>/scripts/respawn.sh <new-session-id>                 # forked strip (the default): resume the fork
 <skill-dir>/scripts/respawn.sh --swap <session.jsonl>.pending   # --in-place strip: swap + resume this session's id
 <skill-dir>/scripts/respawn.sh                                  # plain restart, nothing to swap
+<skill-dir>/scripts/respawn.sh <id> --prompt-file <file>        # any of these, with your own kickoff message
 ```
+
+   Without a message a suitable default kickoff is used. A message from `--prompt-file` (or a short plain `--prompt "..."`) is copied to a private file in `~/.claude/respawn/kickoff/` (mode 0600, kept afterwards), and the resumed CLI gets only a short fixed prompt: read that file and continue. A session that does not bypass permissions may ask before reading it.
 
 3. **End the turn immediately** — reply with one short line (e.g. "Respawning now, back shortly") and stop. Do not keep working after scheduling a real respawn. The watcher will recheck ownership, then stop the captured CLI. A dry run does not schedule anything and need not be the last tool call.
 
-`--swap` applies the session surgery at the only race-free moment: after the watcher has confirmed the CLI process is dead, before relaunch. It runs session-stripper's `apply` (atomic rename; refuses on lineage/liveness/verify failures). If apply refuses, the watcher relaunches the UNSTRIPPED session and rewrites the kickoff prompt to say so — fail-open, nothing is lost. Whatever the CLI appended after the snapshot (the stripping turn itself) is discarded by design.
+`--swap` applies the session surgery at the only race-free moment: after the watcher has confirmed the CLI process is dead, before relaunch. It runs session-stripper's `apply` (atomic rename; refuses on lineage/liveness/verify failures). If apply refuses, the watcher relaunches the UNSTRIPPED session and rewrites the kickoff prompt to say so (still naming your kickoff file) - fail-open, nothing is lost. Whatever the CLI appended after the snapshot (the stripping turn itself) is discarded by design.
+
+### After the respawn: checklist for the resumed session
+
+1. Read the kickoff file, if the prompt names one.
+2. Register on agent-chat again under the same name: `agent-chat register NAME` (needed after a forked strip, harmless otherwise).
+3. Read the chat: `agent-chat read`.
+4. Restart the background watchers you still need (`agent-chat watch`, monitors, polling loops): they died with the old process.
 
 ## How it works
 
@@ -35,7 +50,7 @@ The detached watcher then:
 1. Waits `--grace N` seconds (default 15), then verifies the original foreground session and process identity again. A changed thread, replaced process or pane causes refusal before input/signals. A CLI that already exited is accepted only in its verified original shell.
 2. Stops the captured CLI: Codex receives SIGTERM by verified pid, with no terminal quit keys. Claude receives `/exit` plus a separately guarded Enter; it can queue until turn end. When background shells or agents are running, Claude Code then asks "Background work is running": 1. Exit and stop tasks / 2. Move to background and exit / 3. Stay. The watcher confirms the default with Enter, and only while the selection is on "Exit and stop tasks". Those shells die with the CLI, and the default kickoff tells the agent to re-arm the ones it needs, such as an `agent-chat watch`. The watcher waits up to 15 minutes, or 20s with `--force`, and rechecks ownership before signal escalation. It never retargets a different pid that appeared on the tty.
 3. With `--swap`, applies the pending Claude transcript only after the original CLI is gone. On apply refusal it retains the original and rewrites the kickoff to explain that the session is unstripped.
-4. Verifies the original foreground shell before typing the launch line and again before Enter. The kickoff is a quoted command-line argument, including after a failed swap; nothing is typed into a booting TUI.
+4. Verifies the original foreground shell before typing the launch line and again before Enter. The kickoff is a short quoted command-line argument (your own message stays in its file), including after a failed swap; nothing is typed into a booting TUI.
 5. Waits up to 60s for the resumed session to be proved in the same pane under the original shell. Startup failure or a dialog produces a logged failure and no additional input.
 
 Log: `~/.claude/respawn/respawn.log`.
@@ -60,7 +75,7 @@ Codex tool shells run in a shared daemon, so terminal environment variables and 
 
 ## Verification / caveats
 
-- `--dry-run` synchronously verifies the pane, session, process and parent shell and prints the proposed restart. It starts no watcher and sends no input/signals or swaps.
+- `--dry-run` synchronously verifies the pane, session, process and parent shell and prints the proposed restart. It also checks the kickoff message and the syntax of the relaunch command; a real run repeats these checks before anything is stopped. It starts no watcher and sends no input/signals or swaps.
 - Avoid scheduling while a human is editing that terminal. Ownership checks do not preserve a draft already sitting at its prompt.
 - After a forked strip (new session id), anything keyed to the old id (e.g. an agent-chat registration) is stale — redo it in the resumed session.
 

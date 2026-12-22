@@ -117,7 +117,10 @@ class PrivateTmuxTest(unittest.TestCase):
                 log=home/'.claude/respawn/respawn.log'
                 wait_for(lambda:log.exists() and ('done: resumed session' in log.read_text() or 'ABORT:' in log.read_text()))
                 self.assertIn('done: resumed session',log.read_text())
-                self.assertIn("PROMPT integration kickoff 'quoted' $literal",logfile())
+                self.assertIn('PROMPT [respawn] Your CLI was restarted. Read the file ',logfile())
+                kick,=(home/'.claude/respawn/kickoff').iterdir()
+                self.assertIn(str(kick),logfile())
+                self.assertEqual(kick.read_text(),"integration kickoff 'quoted' $literal\n")
                 command('register','fixture')
                 replacement=command('respawn','fixture','--ignore-cooldown','--no-wait',
                                     '--cmd',shlex.join([str(binary),'resume',TID]))

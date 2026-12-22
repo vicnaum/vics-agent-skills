@@ -3,7 +3,8 @@
 # process birth token and parent shell. Recheck them after every wait; never
 # discover and quit an arbitrary CLI in the saved pane.
 # args: backend addr resume-sid relaunch kickoff grace exit-wait dry cli swap stripper
-#       original-sid tty cli-pid cli-birth shell-pid shell-birth agent-chat-path
+#       original-sid tty cli-pid cli-birth shell-pid shell-birth agent-chat-path [kickoff-file]
+# kickoff is a short prompt; a user message is only in kickoff-file, never in an argument.
 # Backend "bg" is a Claude Code background session (addr = its job id): there is
 # no pane and no shell, so tty/shell are "-" and the daemon stops and resumes it.
 set -u
@@ -11,7 +12,7 @@ BASE="$HOME/.claude/respawn"
 LOG="$BASE/respawn.log"
 TB="$1"; TA="$2"; SID="$3"; RELAUNCH="$4"; KICKOFF="$5"; GRACE="$6"; WAIT_EXIT="$7"; DRY="$8"; CLI="$9"
 SWAP="${10}"; STRIPPER="${11}"; ORIGIN_SID="${12}"; TTY_PATH="${13}"; PID="${14}"; BIRTH="${15}"
-SHELL_PID="${16}"; SHELL_BIRTH="${17}"; AC="${18}"
+SHELL_PID="${16}"; SHELL_BIRTH="${17}"; AC="${18}"; KICKFILE="${19:-}"
 mkdir -p "$BASE"
 log() { echo "[$(date '+%F %T')] [$SID] $*" >> "$LOG"; }
 abort() { log "ABORT: $*"; exit 1; }
@@ -222,7 +223,7 @@ apply_swap() {
     log "swap applied: $SWAP"
   else
     log "WARN: swap refused; relaunching UNSTRIPPED"
-    KICKOFF="[respawn] WARNING: the strip was NOT applied. You are resuming the UNSTRIPPED session; pending copy: $SWAP. See ~/.claude/respawn/respawn.log."
+    KICKOFF="[respawn] WARNING: the strip was NOT applied. You are resuming the UNSTRIPPED session; pending copy: $SWAP. See ~/.claude/respawn/respawn.log.${KICKFILE:+ Then read the file $KICKFILE and continue from there.}"
   fi
 }
 
@@ -234,6 +235,11 @@ LOCK="$BASE/pane-${TB}-${TA//[^a-zA-Z0-9_-]/_}.lock"
 mkdir "$LOCK" 2>/dev/null || abort "another watcher owns this pane"
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 trap 'exit 1' HUP INT TERM
+
+# Still before anything is stopped: whatever the relaunch needs must be usable.
+[ -z "$KICKFILE" ] || [ -r "$KICKFILE" ] || abort "kickoff file is missing or unreadable, session left running: $KICKFILE"
+printf '%s\n' "$RELAUNCH${KICKOFF:+ $(sq "$KICKOFF")}" | /bin/bash -n 2>/dev/null \
+  || abort "relaunch command is not valid shell syntax, session left running: $RELAUNCH"
 
 [ "$TB" != bg ] || respawn_bg
 
