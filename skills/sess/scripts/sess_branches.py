@@ -223,7 +223,7 @@ def _read_fact(path, signature, sidecar, sidecar_signature):
             pass
     marked_parent = stripped or fork_marker
     return dict(parent=parent, continuation=continuation, birth=birth, mtime=mtime / 1e9,
-                parent_corrected=bool(marked_parent and parent != marked_parent))
+                parent_corrected=bool(marked_parent and parent != marked_parent), marked=marked_parent)
 
 
 def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME, extra_homes=()):
@@ -280,7 +280,9 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
     # A copy the user made for another task stays its own session, even when a strip made it.
     explicit = {sid for sid, f in facts.items() if f.get("continuation")} - splits
     for sid, parent in (links or {}).items():
-        if sid != parent and parents.get(sid, parent) == parent:
+        # sess's own link wins when Claude's fork marker names the same source: a Smart distill keeps old eras,
+        # so its first copied rows can belong to a much older ancestor than the session it was made from.
+        if sid != parent and (parents.get(sid, parent) == parent or facts.get(sid, {}).get("marked") == parent):
             parents[sid] = parent
             explicit.add(sid)
     children = defaultdict(list)
