@@ -743,7 +743,19 @@ class Watchdog:
             target_ready=target_ready)
         if reg.get("cli") != "codex" and (self.sess_dir / "claude-transfers" / reg["session_id"]).exists():
             blocker = "account transfer pending"
+        if reg["session_id"] in self.open_distillers():
+            # A Smart distill waits for the user's feedback or Apply; stopping its distiller strands the plan.
+            blocker = "Smart distill open"
         return blocker, live, idle_seconds
+
+    def open_distillers(self):
+        """Session ids of distillers whose Smart distill is still open (sess keeps <source>.work.json)."""
+        found = set()
+        for path in (self.sess_dir / "distill").glob("*.work.json"):
+            actor = object_at(path).get("actor")
+            if isinstance(actor, str):
+                found.add(actor)
+        return found
 
     def retirement_facts(self, reg, parent, parent_live, born, tracked):
         cursors, reports = read_mailbox(self.base, parent)

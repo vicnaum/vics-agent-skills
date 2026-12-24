@@ -520,6 +520,25 @@ class WorkerWatchTest(unittest.TestCase):
                     self.run_watch()
                 stop.assert_not_called()
 
+    def test_cold_distiller_of_an_open_smart_distill_stays_running(self):
+        self.make_retireable_claude()
+        self.spawn.update(role='session', explicit=True)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.put(self.claude / 'sess/distill/source.work.json', {'id': 'w', 'actor': 'child'})
+        with patch.object(watch, 'stop_claude_job') as stop:
+            self.run_watch()
+        stop.assert_not_called()
+        # Once the distill is applied or cancelled (its work file is gone), the cold session is hibernated.
+        (self.claude / 'sess/distill/source.work.json').unlink()
+
+        def stopped(job, home):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stopped) as stop:
+            self.run_watch()
+        stop.assert_called_once()
+
     def test_warm_background_session_stays_running_until_request_is_over_70_minutes_old(self):
         self.make_retireable_claude(idle_minutes=69)
         self.spawn.update(role='session', explicit=True)
