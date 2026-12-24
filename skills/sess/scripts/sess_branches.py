@@ -279,10 +279,33 @@ def branch_ids(facts, live=(), tracked=(), splits=(), links=None):
     parents = {sid: f["parent"] for sid, f in facts.items() if f.get("parent")}
     # A copy the user made for another task stays its own session, even when a strip made it.
     explicit = {sid for sid, f in facts.items() if f.get("continuation")} - splits
-    for sid, parent in (links or {}).items():
-        # sess's own link wins when Claude's fork marker names the same source: a Smart distill keeps old eras,
+    links = links or {}
+
+    def ancestors(node):
+        """The source chain above node, by Claude's evidence and sess's own links."""
+        seen = []
+        while len(seen) < 64:
+            node = links.get(node) or facts.get(node, {}).get("parent")
+            if not node or node in seen:
+                break
+            seen.append(node)
+        return seen
+
+    via_ancestor = {}
+    for sid, parent in links.items():
+        # sess's own link wins when Claude's evidence names the same source: a Smart distill keeps old eras,
         # so its first copied rows can belong to a much older ancestor than the session it was made from.
-        if sid != parent and (parents.get(sid, parent) == parent or facts.get(sid, {}).get("marked") == parent):
+        detected = parents.get(sid, parent)
+        if sid != parent and (detected == parent or facts.get(sid, {}).get("marked") == parent):
+            parents[sid] = parent
+            explicit.add(sid)
+        elif sid != parent and detected in ancestors(parent):
+            # A strip renames the source's own fork marker (naming the source's parent) to the copy, so the
+            # copy's evidence names an older session of the same chain. Decided below, once all links are in.
+            via_ancestor[sid] = (parent, detected)
+    for sid, (parent, detected) in via_ancestor.items():
+        # Only when nothing else already continues that source: two diverged lines stay two rows.
+        if not any(other != sid and parents.get(other) == parent and other in explicit for other in parents):
             parents[sid] = parent
             explicit.add(sid)
     children = defaultdict(list)
