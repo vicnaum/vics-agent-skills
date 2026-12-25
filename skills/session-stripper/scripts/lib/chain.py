@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 from .image_tokens import (DEFAULT_TIER, content_image_stats, image_payload_chars,
-                           iter_image_blocks, tier_for_model)
+                           is_pdf_block, iter_media_blocks, tier_for_model)
 
 
 # Matches a text block whose entire content (modulo surrounding whitespace) is a
@@ -825,9 +825,11 @@ def count_content_chars(obj):
                     # Attribute wrapped <thinking>/<think> text blocks to the
                     # thinking bucket so they show up in analyze() output.
                     counts["thinking"] += char_count
+                elif is_pdf_block(block):
+                    counts["image"] += char_count     # priced by page, like images by pixels
                 elif block_type != "image" and isinstance(block.get("content"), list):
                     nested = sum(image_payload_chars(b)
-                                 for b, _ in iter_image_blocks(block["content"]))
+                                 for b, _ in iter_media_blocks(block["content"]))
                     bucket = block_type if block_type in counts else "other"
                     counts[bucket] += char_count - nested
                     counts["image"] += nested

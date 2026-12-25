@@ -20,6 +20,7 @@ from helpers import build_session  # noqa: F401 — sets up sys.path for lib imp
 
 from lib.image_tokens import (
     HIGH_RES,
+    PDF_PAGE_TOKENS,
     STANDARD,
     anthropic_image_tokens,
     content_image_stats,
@@ -306,6 +307,21 @@ class TestNestedImages(unittest.TestCase):
         self.assertEqual(s["nested"], 1)
         self.assertEqual(s["tokens"], 16 + 45 * 36)
         self.assertGreater(s["chars"], 0)
+
+    def test_pdf_is_priced_by_page_not_base64_size(self):
+        # A 4-page scanned PDF read with Read was 5.8M base64 chars: chars/4 made it 1.4M tokens and the Strip
+        # estimate claimed to free more than the whole context.
+        pages = b"".join(b"<< /Type /Page /Parent 1 0 R >>\n" for _ in range(4))
+        raw = b"%PDF-1.4\n<< /Type /Pages /Count 4 >>\n" + pages + b"\x00" * 3_000_000
+        pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                              "data": base64.b64encode(raw).decode()}}
+        s = content_image_stats([{"type": "tool_result", "tool_use_id": "t", "content": [pdf]}])
+        self.assertEqual(s["tokens"], 4 * PDF_PAGE_TOKENS)
+        self.assertEqual(s["count"], 0)                    # images only
+        self.assertGreater(s["chars"], 4_000_000)          # its chars leave the text estimate
+        from lib.chain import count_content_chars
+        c = count_content_chars({"message": {"content": [pdf]}})
+        self.assertEqual(c["image"], c["total"])           # a top-level PDF isn't text either
 
 
 if __name__ == "__main__":

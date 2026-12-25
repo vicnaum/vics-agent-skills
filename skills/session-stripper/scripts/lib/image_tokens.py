@@ -285,6 +285,52 @@ def iter_image_blocks(content, _parent=None):
             yield from iter_image_blocks(block["content"], block)
 
 
+# Anthropic sizes each PDF page as its extracted text plus an image of the page,
+# about 1,500-3,000 text tokens and an image on top. Its base64 size says
+# nothing: a 4-page scanned PDF of 4.3 MB read as 1.4M tokens at chars/4.
+PDF_PAGE_TOKENS = 3_000
+
+
+def is_pdf_block(block) -> bool:
+    """A base64 PDF `document` block, top level or inside a tool_result."""
+    if not isinstance(block, dict) or block.get("type") != "document":
+        return False
+    src = block.get("source")
+    return (isinstance(src, dict) and src.get("type") == "base64"
+            and src.get("media_type") == "application/pdf")
+
+
+def pdf_block_tokens(block) -> int:
+    """Token cost of a base64 PDF block, from its page count. Without a
+    readable page count, assume a page per 100 KB, at least one."""
+    data = block["source"].get("data") or ""
+    try:
+        pages = len(re.findall(rb"/Type\s*/Page(?![s\w])", base64.b64decode(data, validate=False)))
+    except Exception:
+        pages = 0
+    if not pages:
+        pages = max(1, len(data) * 3 // 4 // 100_000)
+    return pages * PDF_PAGE_TOKENS
+
+
+def iter_media_blocks(content, _parent=None):
+    """Like iter_image_blocks, plus base64 PDF documents: both are priced by
+    what they show, never by their base64 size. Counting only."""
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image" or is_pdf_block(block):
+            yield block, _parent
+        elif isinstance(block.get("content"), list):
+            yield from iter_media_blocks(block["content"], block)
+
+
+def media_block_tokens(block, tier: ImageTier = DEFAULT_TIER) -> int:
+    return pdf_block_tokens(block) if is_pdf_block(block) else image_block_tokens(block, tier)
+
+
 def image_payload_chars(block) -> int:
     """Characters an image block occupies when serialized (what chars/4
     sizing would have charged for it)."""
@@ -293,12 +339,14 @@ def image_payload_chars(block) -> int:
 
 def content_image_stats(content, tier: ImageTier = DEFAULT_TIER) -> dict:
     """Images in a content list: count, nested count, serialized chars and
-    token cost on `tier`."""
+    token cost on `tier`. Chars and tokens include base64 PDFs, priced by
+    page; the counts stay images only."""
     stats = {"count": 0, "nested": 0, "chars": 0, "tokens": 0}
-    for block, parent in iter_image_blocks(content):
-        stats["count"] += 1
-        if parent is not None:
-            stats["nested"] += 1
+    for block, parent in iter_media_blocks(content):
+        if block.get("type") == "image":
+            stats["count"] += 1
+            if parent is not None:
+                stats["nested"] += 1
         stats["chars"] += image_payload_chars(block)
-        stats["tokens"] += image_block_tokens(block, tier)
+        stats["tokens"] += media_block_tokens(block, tier)
     return stats
