@@ -1,4 +1,8 @@
-"""The newest exchanges a slim leaves alone: every record from the user's Nth last prompt on."""
+"""The newest exchanges a slim leaves alone: every record from the user's Nth last prompt on.
+
+Hidden thinking is the exception, on models that bind it to everything said before (preserved_thinking.py): the API
+drops it from any history that was edited further up, so the stripper takes it out of the file as after every slim.
+"""
 from .attachment_cost import envelope_rendered_chars
 from .chain import (chain_token_parts, estimate_tokens, load_session, restored_records, session_model,
                     walk_active_chain)
@@ -27,7 +31,13 @@ def is_prompt(record):
     if queued_prompt(record):
         return True
     found = _prompt(record)
-    return bool(found and found[0] and not found[1] and found[0] != "[offloaded epoch]")
+    if found is None:           # _prompt takes "[agent-chat ..." for mail; from the user himself it is a prompt
+        content = (record.get("message") or {}).get("content")
+        return (record.get("type") == "user" and (record.get("origin") or {}).get("kind") == "human"
+                and record.get("turnOrigin") != "peer" and not record.get("isSidechain")
+                and not record.get("isCompactSummary") and not (isinstance(content, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content)))
+    return bool(found[0] and not found[1] and found[0] != "[offloaded epoch]")
 
 
 def kept_range(objects, prompts):
@@ -56,7 +66,7 @@ def kept_range(objects, prompts):
     elif not prompts or not starts:
         best = nothing
     else:
-        start = starts[-prompts] if len(starts) > prompts else 0        # fewer prompts than that: all of it stays
+        start = starts[-prompts] if len(starts) >= prompts else 0        # fewer prompts than that: all of it stays
         best = {"prompts": min(prompts, len(starts)), "tokens": tokens(start), "from_pos": start}
     if best["from_pos"] is not None:
         best["uuids"] = {record["uuid"] for record in records(best["from_pos"]) if record.get("uuid")}

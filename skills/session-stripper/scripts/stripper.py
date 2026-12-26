@@ -1026,7 +1026,7 @@ def main():
                              help="Include dialogue and tool lengths in a fresh JSON dry run")
     p_strip_all.add_argument("--keep-prompts", type=prompts_arg, metavar="N|auto",
                              help="Leave everything from the user's Nth last prompt on untouched: words, tool calls, "
-                                  "thinking and mail (auto: up to 3 prompts, as many as fit 100k tokens)")
+                                  "results, reminders and mail (auto: up to 3 prompts, as many as fit 100k tokens)")
     p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
     p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
     p_strip_all.add_argument("--mail-keep-each", type=int, default=3)

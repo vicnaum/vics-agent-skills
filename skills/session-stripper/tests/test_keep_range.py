@@ -1,5 +1,4 @@
-"""The newest exchanges stay exactly as they are: words, tool calls, results, thinking, reminders and mail."""
-import copy
+"""The newest exchanges stay exactly as they are: words, tool calls, results, reminders and mail."""
 import json
 import subprocess
 import sys
@@ -69,6 +68,36 @@ class KeepRange(unittest.TestCase):
         big = turn(9)
         big[2][1][0]["content"] = "z" * 500_000
         self.assertEqual(kept_range(load_session(session(turn(1) + big + turn(3))), "auto")["prompts"], 1)
+
+    def test_auto_and_its_number_mean_the_same_range(self):
+        peer = ("user", "x" * 500_000, {"origin": {"kind": "peer"}})
+        objects = load_session(session([peer, ("assistant", text("Ok."), {})] + turn(1)))
+        auto = kept_range(objects, "auto")
+        self.assertEqual((auto["prompts"], auto["from_pos"]), (1, 2))
+        self.assertEqual(kept_range(objects, 1), auto)
+
+    def test_the_users_own_words_about_agent_chat_are_a_prompt(self):
+        path = session([("user", "[agent-chat] how do I turn this off?", HUMAN)] + turn(1)[1:])
+        self.assertEqual(kept_range(load_session(path), 5)["prompts"], 1)
+
+    def test_slimming_again_counts_every_sent_mail_once(self):
+        send = [{"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "agent-chat send --to worker hello"}}]
+        result = [{"type": "tool_result", "tool_use_id": "s1", "content": "ok"}]
+        path = session([r for n in range(1, 4) for r in turn(n)] + [("user", "Tell it.", HUMAN), ("assistant", send, {}),
+                       ("user", result, {}), ("assistant", text("Sent."), {})])
+        for _ in range(3):
+            path = Path(run("strip-all", path, "--new-fork", "--mail", "--mail-keep-hours", 0, "--mail-keep-each", 0,
+                            "--keep-prompts", 1)["path"])
+            self.assertIn("worker | 3 / 1 |", json.dumps(bodies(path), ensure_ascii=False))
+
+    def test_one_delivery_logged_on_both_sides_of_the_edge_stays_one(self):
+        first = ("user", "Stop hook feedback:\n" + MAIL, {"isMeta": True})
+        second = ("attachment", {"type": "hook_blocking_error", "hookEvent": "Stop", "blockingError": {"blockingError": MAIL}}, {})
+        path = session(turn(1)[:3] + [first, ("user", "Go on.", HUMAN), second, ("assistant", text("Yes."), {})])
+        for _ in range(2):
+            path = Path(run("strip-all", path, "--new-fork", "--mail", "--mail-keep-hours", 0, "--mail-keep-each", 0,
+                            "--keep-prompts", 1)["path"])
+            self.assertEqual(json.dumps(bodies(path), ensure_ascii=False).count("[#room]"), 2)
 
     def test_a_prompt_typed_while_the_agent_worked_counts(self):
         queued = ("attachment", {"type": "queued_command", "prompt": "And this?", "origin": {"kind": "human"}}, {})

@@ -201,6 +201,11 @@ def summary(contacts, agents):
     return "\n" + "\n".join(rows + ["</agent-mail-summary>"])
 
 
+def _stop(record, text):
+    return ((record.get("attachment") or {}).get("type") == "hook_blocking_error"
+            or text.startswith("Stop hook feedback:"))
+
+
 def timestamp(record):
     try:
         return datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -223,11 +228,13 @@ def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before
     contacts, items, remaining = {}, [], Counter()
     seen_stop, counted = {}, set()
     chars = count = 0
+    staying = {}
     for r in chain:
         if r.get("type") == "assistant":
             for name in recipients(r):
                 date = r.get("timestamp", "")[:16].replace("T", " ")
-                row = history.setdefault(name, {})
+                # A send that stays in the transcript is counted again next time: only the others are carried on.
+                row = (staying if r.get("uuid") in keep else history).setdefault(name, {})
                 row.setdefault("first", date)
                 row.update(last=date, count=row.get("count", 0) + 1)
             continue
@@ -237,7 +244,7 @@ def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before
             kind = (r.get("attachment") or {}).get("type")
             duplicate = False
             identity = mail.raw.split("removed: id ")[0] if mail.stub else mail.raw
-            if kind == "hook_blocking_error" or owner[key].startswith("Stop hook feedback:"):
+            if _stop(r, owner[key]):
                 duplicate = identity in seen_stop and seen_stop[identity] != kind
                 if duplicate:
                     del seen_stop[identity]
@@ -263,8 +270,10 @@ def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before
 
     for name, row in contacts.items():
         s = history.get(name, {})
-        if s.get("count"):
-            row.update(sent=s["count"], first=min(row["first"], s["first"]), last=max(row["last"], s["last"]))
+        for sends in (s, staying.get(name, {})):
+            if sends.get("count"):
+                row.update(sent=row["sent"] + sends["count"], first=min(row["first"], sends["first"]),
+                           last=max(row["last"], sends["last"]))
 
         if not row["body"]:
             row["body"] = s.get("excerpt", "")
@@ -276,8 +285,11 @@ def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before
     if before is None:
         before = compute_active_chain_tokens(objects)
     changes, newest, decisions = {}, None, {}
+    # A Stop delivery logged twice, once on each side of the untouched range: both copies stay, or the next slim
+    # would take the line and the original for two mails.
+    held = {m.raw for r, owner, key, m, _, _ in items if r.get("uuid") in keep and _stop(r, owner[key])}
     for r, owner, key, m, ping, duplicate in items:
-        if r.get("uuid") in keep:
+        if r.get("uuid") in keep or not m.stub and m.raw in held and _stop(r, owner[key]):
             decisions.setdefault(m.raw, False)
             continue
         field = (id(owner), key)
