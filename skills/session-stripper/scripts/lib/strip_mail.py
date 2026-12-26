@@ -5,11 +5,12 @@ from datetime import datetime
 import re
 import shlex
 
-from .chain import compute_active_chain_tokens, load_session, walk_active_chain
+from .chain import compute_active_chain_tokens, load_session, restored_records, walk_active_chain
 from .fork import read_state
 
 HEADER = re.compile(r"(?m)^📨 agent-chat \([^\n)]+\):\n")
 ENTRY = re.compile(r"(?m)^\[#[^\n\]]+\] \[(\d{4}-\d\d-\d\d \d\d:\d\d)\] ([\w.-]+)(?: → you)?: ?")
+# Shared with dialogue trimming. Groups are sender, timestamp and recovery id.
 STUB = re.compile(r"(?m)^\[mail from ([\w.-]+), ([\d :\-]+), [\d,]+ characters, removed: id ([\w-]+)\]$")
 PING = "[automatic ping]"
 PING_STUB = re.compile(r"(?m)^\[automatic ping\]$")
@@ -49,7 +50,14 @@ def fields(record):
                 return
     if record.get("type") == "user":
         for owner, key in _strings(record.get("message") or {}, "content"):
-            if kind == "peer" or (record.get("isMeta") is True and owner[key].startswith("Stop hook feedback:")):
+            # A restored result can carry other text blocks beside the delivery.
+            block = owner if isinstance(owner, dict) else {}
+            origin = block.get("origin") or {}
+            source = origin.get("kind") if isinstance(origin, dict) else origin
+            if (source and source != "peer") or block.get("promptSource") in ("typed", "queued"):
+                continue
+            meta = record.get("isMeta") is True or block.get("isMeta") is True
+            if kind == "peer" or source == "peer" or (meta and owner[key].startswith("Stop hook feedback:")):
                 yield owner, key
     elif record.get("type") == "attachment":
         if a.get("type") == "queued_command" and kind == "peer":
@@ -122,11 +130,22 @@ def deliveries(record):
             yield owner, key, mail
 
 
+def active_records(objects):
+    """Include the parallel calls and results Claude restores at each chain position."""
+    chain = walk_active_chain(objects)
+    siblings = {}
+    for pos, record in restored_records(objects, chain):
+        siblings.setdefault(pos, []).append(record)
+    for pos, record in enumerate(chain):
+        yield record
+        yield from siblings.get(pos, ())
+
+
 def show_mail(path, ident):
     seen = set()
     while path and path not in seen:
         seen.add(path)
-        matches = [mail.raw for record in walk_active_chain(load_session(path))
+        matches = [mail.raw for record in active_records(load_session(path))
                    if record.get("uuid", "")[:8] == ident.split("-")[0]
                    for _, _, mail in deliveries(record) if mail.ident == ident and not mail.stub]
         if len(matches) == 1:
@@ -191,7 +210,7 @@ def timestamp(record):
 
 def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before=None):
     """Edit in memory. Preview can undo just the mail edits to price both Strip choices."""
-    chain = walk_active_chain(objects)
+    chain = active_records(objects)
     end = next((t for t in map(timestamp, reversed(objects)) if t is not None), None)
     prior = read_state(path) or {}
     visited = set()

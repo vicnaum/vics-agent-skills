@@ -198,3 +198,33 @@ class MailTest(unittest.TestCase):
         second = Path(cli(first, *flags)["path"])
         self.assertIn("report 5", second.read_text())
         self.assertIn("writer | 6 / 1", second.read_text())
+
+    def test_restored_send_and_mixed_result_are_counted_edited_and_recoverable(self):
+        prompt, call, result, inbox, last = self.records
+        call["message"]["id"] = "parallel"
+        sibling = dict(call, uuid="aaaaaaaa-0000-4000-8000-000000000001",
+                       message=dict(call["message"], content=[
+                           dict(type="tool_use", name="Bash", id="parallel-send",
+                                input={"command": "agent-chat send --to writer thanks"})]))
+        text = HEADER + line(0)
+        restored = dict(result, uuid="bbbbbbbb-0000-4000-8000-000000000002",
+                        parentUuid=sibling["uuid"], message=dict(role="user", content=[
+                            dict(type="tool_result", tool_use_id="parallel-send", content="ok"),
+                            dict(type="text", text="other feedback"),
+                            dict(type="text", text=text, origin=PEER),
+                            dict(type="text", text=STOP + text, origin={"kind": "human"})]))
+        save_session(self.path, [prompt, call, sibling, restored, result, inbox, last], create_backup=False)
+        preview = cli(self.path, "--dry-run", "--preview-min-chars", "10")
+        self.assertEqual(preview["mail"]["count"], 7)
+        fork = cli(self.path, "--mail")
+        self.assertEqual(fork["tokens_after"], preview["tokens_after"] - preview["mail"]["tokens_saved"])
+        records = load_session(fork["path"])
+        blocks = records[3]["message"]["content"]
+        self.assertEqual(blocks[0]["tool_use_id"], "parallel-send")
+        self.assertEqual(blocks[1]["text"], "other feedback")
+        self.assertIn("removed: id bbbbbbbb-1", blocks[2]["text"])
+        self.assertEqual(blocks[3]["text"], STOP + text)
+        self.assertIn("writer | 7 / 2", str(records[5]))
+        self.assertEqual(subprocess.check_output([sys.executable, SCRIPT, "show-mail", fork["path"],
+                                                 "bbbbbbbb-1"], text=True).strip(), line(0))
+        subprocess.check_call([sys.executable, SCRIPT, "verify", fork["path"]])
