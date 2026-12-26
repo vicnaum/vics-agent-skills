@@ -199,7 +199,9 @@ def size_map(path, end=None, leaf=None, free=None, retained=(), retained_ends=()
             "unchanged_turns": continuation, "map": _render_map(turns[continuation:], free)}
 
 
-def build_ranges(path, end, leaf, digest, epochs, title):
+def build_ranges(path, end, leaf, digest, epochs, title, tail=None):
+    """epochs cover the snapshot (end, leaf). tail = (end, leaf) of a later state of the same conversation: whatever
+    was said after the snapshot is kept word for word behind it."""
     records, chain, actual = _source(path, end, leaf)
     if actual != digest:
         raise ValueError("the original transcript changed since Smart distill started")
@@ -222,6 +224,12 @@ def build_ranges(path, end, leaf, digest, epochs, title):
         next_turn = last["index"]
     if not epochs or next_turn != len(turns):
         raise ValueError("epochs must cover every turn")
+
+    if tail and tail["end"] > end:
+        later, whole, _ = _source(path, tail["end"], tail.get("leaf"))
+        if [r["uuid"] for r in whole[:len(chain)]] != [r["uuid"] for r in chain]:
+            raise ValueError("the conversation went back to an earlier point since Smart distill started")
+        records = later     # the ranges only touch positions inside the snapshot
 
     fork = str(uuid.uuid4())
     stage = fork_session(path, new_session_id=fork, custom_title=title, envelopes=records,

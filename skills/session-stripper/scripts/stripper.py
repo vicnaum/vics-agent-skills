@@ -620,7 +620,7 @@ def cmd_distill_ranges(args):
     from lib.distill import build_ranges
     spec = json.loads(Path(args.summaries_file).read_text(encoding="utf-8"))
     return build_ranges(args.session, spec["end"], spec.get("leaf"), spec["digest"],
-                        spec["epochs"], spec["title"])
+                        spec["epochs"], spec["title"], spec.get("tail"))
 
 
 def cmd_snapshot(args):
