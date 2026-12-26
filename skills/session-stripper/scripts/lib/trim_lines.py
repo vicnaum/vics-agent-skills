@@ -11,16 +11,17 @@ line ranges to delete; `apply_ranges` deletes them. A script holds the guarantee
 import hashlib
 import json
 import re
+from pathlib import Path
 
 from .chain import (build_uuid_index, estimate_tokens, load_session, remove_objects_and_rewire, restored_records,
                     save_session, walk_active_chain)
 from .distill import _prompt
 from .strip_mail import PING, STUB, fields
 
-# What compact_range writes, whole and exact. A marker carries the origin of the first record it replaced, often the
-# user's, so only this shape sets it apart from something the user typed or quoted.
+# What compact_range writes. A marker carries the origin of the first record it replaced, often the user's, and the
+# user can paste one: see `_summary` for the proof that it is no text of his.
 SUMMARY = re.compile(r'\A<persisted-range from="\d+" to="\d+" count="(\d+)">\n'
-                     r'Saved to: [0-9a-f-]{36}/persisted/message \(\1 files?\)\n(?:.*\n)?</persisted-range>\s*\Z', re.S)
+                     r'Saved to: ([0-9a-f-]{36})/persisted/message \(\1 files?\)\n(?:.*\n)?</persisted-range>\s*\Z', re.S)
 
 
 def _texts(record):
@@ -30,6 +31,22 @@ def _texts(record):
         return [(None, content)]
     return [(i, b["text"]) for i, b in enumerate(content or [])
             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+
+
+def _summary(record, text, path):
+    """True for a summary Claude Code or this tool wrote. Proof for ours: a marker keeps the uuid of the first record
+    it replaced, and that very record lies among the saved originals. No typed or pasted message has that."""
+    if record.get("isCompactSummary"):
+        return True
+    match = SUMMARY.match(text)
+    if not match:
+        return False
+    name = Path(match[2]) / "persisted" / "message" / f"{record.get('uuid')}.json"
+    project = Path(path).absolute().parent
+    for folder in (project, project.parent):                    # beside the transcript, or it waits in a subfolder
+        if (folder / name).is_file() or any(folder.glob(f"*/{name}")):
+            return True
+    return any(project.parent.parent.glob(f"*/{name}"))         # moved to another project, waiting in a subfolder
 
 
 def _dialogue(objects):
@@ -57,7 +74,7 @@ def _queued(record):
     return prompt if isinstance(prompt, str) and prompt.strip() else ""
 
 
-def _blocks(objects):
+def _blocks(objects, path):
     """(record, block index, who, first deletable line, lines) for every text block, in order."""
     for record in _dialogue(objects):
         queued = _queued(record)
@@ -72,7 +89,7 @@ def _blocks(objects):
             lines = text.split("\n")
             if record["type"] == "assistant":
                 yield record, index, "agent", 0, lines
-            elif SUMMARY.match(text) or record.get("isCompactSummary"):
+            elif _summary(record, text, path):
                 # A strip's marker names the saved files in its first two lines and closes with a tag.
                 yield record, index, "summary", 2 if SUMMARY.match(text) else 0, lines
             else:
@@ -80,11 +97,11 @@ def _blocks(objects):
                 yield record, index, "user" if prompt and prompt[0] and not prompt[1] else "other", None, lines
 
 
-def rows(objects):
+def rows(objects, path):
     """{"digest", "lines", "blocks": [{"start", "who", "ts", "text", "from"}]}: `start` is the number of the block's
     first line, `from` the first line in it that may be deleted (absent: none)."""
     out, number, digest = [], 1, hashlib.sha256()
-    for record, index, who, first, lines in _blocks(objects):
+    for record, index, who, first, lines in _blocks(objects, path):
         row = {"start": number, "who": who, "ts": record.get("timestamp"), "text": "\n".join(lines)}
         if first is not None:
             row["from"] = number + first
@@ -115,7 +132,7 @@ def _is_result(record):
 def apply_ranges(session_path, digest, ranges, dry_run=False):
     """Delete the lines in `ranges` ([[first, last], ...], numbers from `rows`). -> stats"""
     objects = load_session(session_path)
-    current = rows(objects)
+    current = rows(objects, session_path)
     if current["digest"] != digest:
         raise ValueError("the conversation changed since it was read")
     drop = set()
@@ -126,7 +143,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
         drop.update(range(pair[0], pair[1] + 1))
 
     number, deleted, refused, chars, edits = 1, 0, 0, 0, {}
-    for record, index, who, first, lines in _blocks(objects):
+    for record, index, who, first, lines in _blocks(objects, session_path):
         kept = []
         for offset, line in enumerate(lines):
             if number + offset not in drop:
@@ -142,7 +159,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
             edits.setdefault(id(record), (record, {}))[1][index] = "\n".join(kept)
 
     order = list(_dialogue(objects))
-    before = _evidence(order)
+    before = _evidence(order, session_path)
     # Claude restores parallel tool calls through a record of the same message on the chain: that record must stay.
     beside = {(r.get("message") or {}).get("id") for _, r in
               restored_records(objects, walk_active_chain(objects, build_uuid_index(objects)))
@@ -174,7 +191,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
     orphans = {order[i]["uuid"] for i in stubs if i not in answered}
 
     objects, removed, _, _ = remove_objects_and_rewire(objects, empty | orphans)
-    if _evidence(_dialogue(objects)) != before:
+    if _evidence(_dialogue(objects), session_path) != before:
         raise RuntimeError("the trim would lose more than the agent's lines; nothing was changed")
     if not dry_run:
         save_session(session_path, objects, create_backup=False)
@@ -182,7 +199,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
             "removed_mail_lines": len(orphans), "est_tokens_saved": estimate_tokens(chars)}
 
 
-def _evidence(records):
+def _evidence(records, path):
     """What a trim must never change: every word the user typed, and every tool call and result, in order."""
     out = []
     for record in records:
@@ -193,7 +210,7 @@ def _evidence(records):
         if _queued(record):
             out.append(("queued", _queued(record)))
         elif record.get("type") == "user" and not _is_result(record) and not _delivered(record):
-            out.extend(("user", text) for _, text in _texts(record) if text.strip() and not SUMMARY.match(text))
+            out.extend(("user", text) for _, text in _texts(record) if text.strip() and not _summary(record, text, path))
     return out
 
 

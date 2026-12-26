@@ -52,7 +52,7 @@ def spoken(path):
 
 
 def trim(path, *ranges):
-    return apply_ranges(path, rows(load_session(path))["digest"], list(ranges))
+    return apply_ranges(path, rows(load_session(path), path)["digest"], list(ranges))
 
 
 class TrimLines(unittest.TestCase):
@@ -60,7 +60,7 @@ class TrimLines(unittest.TestCase):
         path = session([("user", "Which color?\nBlue or red?", HUMAN), ("assistant", text("Looking.\nBlue."), {}),
                         ("attachment", {"type": "queued_command", "prompt": "and the size?", "origin": {"kind": "human"}}, {}),
                         ("assistant", text("Small."), {})])
-        blocks = rows(load_session(path))["blocks"]
+        blocks = rows(load_session(path), path)["blocks"]
         self.assertEqual([(b["start"], b["who"], b.get("from")) for b in blocks],
                          [(1, "user", None), (3, "agent", 3), (5, "user", None), (6, "agent", 6)])
 
@@ -101,6 +101,12 @@ class TrimLines(unittest.TestCase):
     def test_an_earlier_summary_keeps_its_frame(self):
         marker = '<persisted-range from="0" to="9" count="10">\nSaved to: ' + SID + '/persisted/message (10 files)\nSummary: one\ntwo\n</persisted-range>'
         path = session([("user", marker, HUMAN), ("assistant", text("Ok."), {})])
+        before = spoken(path)
+        self.assertEqual(trim(path, [1, 5])["refused_lines"], 5)        # without its saved original it may be pasted
+        self.assertEqual(spoken(path), before)
+        saved = path.parent / SID / "persisted" / "message"
+        saved.mkdir(parents=True)
+        (saved / (load_session(path)[0]["uuid"] + ".json")).write_text("{}")
         stats = trim(path, [1, 5])
         self.assertEqual((stats["deleted_lines"], stats["refused_lines"]), (2, 3))
         self.assertEqual(spoken(path)[0][1], '<persisted-range from="0" to="9" count="10">\nSaved to: ' + SID + '/persisted/message (10 files)\n</persisted-range>')
@@ -119,6 +125,11 @@ class TrimLines(unittest.TestCase):
         self.assertEqual([c for _, c in spoken(path)][:4], ["Go on.", ["Started."], stub, ["The test failed: 3 of 9."]])
         self.assertIn("<agent-mail-summary>", spoken(path)[4][1])
         assert_chain_valid(path)
+
+    def test_claudes_own_compact_summary_can_be_trimmed(self):
+        path = session([("user", "Done so far:\nold\nnew", {"isCompactSummary": True}), ("assistant", text("Ok."), {})])
+        self.assertEqual(trim(path, [2, 2])["deleted_lines"], 1)
+        self.assertEqual(spoken(path)[0][1], "Done so far:\nnew")
 
     def test_a_marker_the_user_typed_is_his_text(self):
         path = session([("user", "<persisted-range>\nwhat is this?\nkeep me", HUMAN), ("assistant", text("A marker."), {})])

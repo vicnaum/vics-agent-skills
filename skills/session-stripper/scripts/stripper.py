@@ -646,7 +646,7 @@ def cmd_trim_rows(args):
     """Numbered dialogue lines for an outside reader that decides what to delete."""
     from lib.chain import load_session
     from lib.trim_lines import rows
-    result = rows(load_session(args.session))
+    result = rows(load_session(args.session), args.session)
     print(f"{result['lines']} dialogue lines in {len(result['blocks'])} blocks")
     return result
 
