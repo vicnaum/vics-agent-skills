@@ -642,6 +642,26 @@ def dialogue_rows(objects):
     return {"chain": rows}
 
 
+def cmd_trim_rows(args):
+    """Numbered dialogue lines for an outside reader that decides what to delete."""
+    from lib.chain import load_session
+    from lib.trim_lines import rows
+    result = rows(load_session(args.session))
+    print(f"{result['lines']} dialogue lines in {len(result['blocks'])} blocks")
+    return result
+
+
+def cmd_trim_apply(args):
+    """Delete whole dialogue lines: the assistant's own and those of an earlier summary, never the user's."""
+    from lib.trim_lines import apply_ranges
+    spec = json.loads(Path(args.ranges_file).read_text(encoding="utf-8"))
+    _prepare_target(args, "trim-apply")
+    stats = apply_ranges(args.session, spec["digest"], spec["ranges"], dry_run=args.dry_run)
+    _reset_usage_after_strip(args.session, args.dry_run, calibration=getattr(args, "_calibration", None))
+    print(f"Deleted {stats['deleted_lines']} lines; {stats['refused_lines']} protected lines stayed.")
+    return stats
+
+
 def cmd_size_map(args):
     from lib.distill import size_map
     previous = json.loads(Path(args.continue_from).read_text(encoding="utf-8")) if args.continue_from else {}
@@ -995,6 +1015,15 @@ def main():
     p_mail.add_argument("id")
     p_mail.set_defaults(func=cmd_show_mail)
 
+    p_trim_rows = subparsers.add_parser("trim-rows", help="Number the dialogue lines (use --json)")
+    p_trim_rows.add_argument("session")
+    p_trim_rows.set_defaults(func=cmd_trim_rows)
+    p_trim_apply = subparsers.add_parser("trim-apply", help="Delete dialogue lines named by a ranges file")
+    add_common_args(p_trim_apply)
+    add_fork_args(p_trim_apply)
+    p_trim_apply.add_argument("--ranges-file", required=True, help='JSON: {"digest": from trim-rows, "ranges": [[1, 4]]}')
+    p_trim_apply.set_defaults(func=cmd_trim_apply)
+
     # reset-usage — fix CC's context gauge without stripping anything
     p_reset_usage = subparsers.add_parser(
         "reset-usage",
@@ -1256,7 +1285,7 @@ def main():
     p_current.set_defaults(func=cmd_current)
 
     for command in (p_strip_all, p_compact_range, p_persist_range, p_reset_usage, p_apply, p_verify, p_chain,
-                    p_size_map, p_distill, p_fork):
+                    p_size_map, p_distill, p_fork, p_trim_rows, p_trim_apply):
         command.add_argument("--json", dest="json_output", action="store_true", help="Print one JSON result")
 
     args = parser.parse_args()

@@ -201,6 +201,25 @@ def collapse(path, end, summary=None):
     _stripper("apply", path, timeout=900)
 
 
+def trim_rows(path):
+    """The numbered dialogue lines of a transcript: {"digest", "lines", "blocks"}."""
+    data = _stripper("trim-rows", path)
+    if not isinstance(data.get("digest"), str) or not isinstance(data.get("blocks"), list):
+        raise RuntimeError("stripper returned no dialogue lines")
+    return data
+
+
+def trim_apply(path, digest, ranges):
+    """Delete those dialogue lines in a fork nobody has resumed yet."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as file:
+        json.dump({"digest": digest, "ranges": ranges}, file)
+        file.flush()
+        data = _stripper("trim-apply", path, "--ranges-file", file.name, timeout=900)
+    if Path(data["path"]).resolve() != Path(path).expanduser().resolve():
+        raise RuntimeError("stripper trimmed another file than the fork")
+    return data
+
+
 def verify(path):
     """Return normally only when the stripper verified the transcript at path."""
     if _stripper("verify", path).get("valid") is not True:
