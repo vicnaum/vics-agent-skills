@@ -16,6 +16,7 @@ from pathlib import Path
 from .chain import (build_uuid_index, estimate_tokens, load_session, remove_objects_and_rewire, restored_records,
                     save_session, walk_active_chain)
 from .distill import _prompt
+from .keep_range import queued_prompt as _queued
 from .strip_mail import PING, STUB, fields
 
 # What compact_range writes. A marker carries the origin of the first record it replaced, often the user's, and the
@@ -60,20 +61,6 @@ def _dialogue(objects):
         yield from beside.get(pos, ())
 
 
-def _queued(record):
-    """What the user typed while the agent worked: it reaches the model as an attachment."""
-    a = record.get("attachment") if record.get("type") == "attachment" else None
-    if not isinstance(a, dict) or a.get("type") != "queued_command":
-        return ""
-    origin = a.get("origin") or record.get("origin")
-    if (origin.get("kind") if isinstance(origin, dict) else origin) != "human":
-        return ""
-    prompt = a.get("prompt")
-    if isinstance(prompt, list):
-        prompt = "\n".join(b.get("text", "") for b in prompt if isinstance(b, dict) and b.get("type") == "text")
-    return prompt if isinstance(prompt, str) and prompt.strip() else ""
-
-
 def _blocks(objects, path):
     """(record, block index, who, first deletable line, lines) for every text block, in order."""
     for record in _dialogue(objects):
@@ -97,18 +84,18 @@ def _blocks(objects, path):
                 yield record, index, "user" if prompt and prompt[0] and not prompt[1] else "other", None, lines
 
 
-def rows(objects, path):
+def rows(objects, path, keep=()):
     """{"digest", "lines", "blocks": [{"start", "who", "ts", "text", "from"}]}: `start` is the number of the block's
     first line, `from` the first line in it that may be deleted (absent: none)."""
     out, number, digest = [], 1, hashlib.sha256()
     for record, index, who, first, lines in _blocks(objects, path):
         row = {"start": number, "who": who, "ts": record.get("timestamp"), "text": "\n".join(lines)}
-        if first is not None:
+        if first is not None and record.get("uuid") not in keep:
             row["from"] = number + first
         digest.update(json.dumps([record.get("uuid"), index, who, row["text"]], ensure_ascii=False).encode())
         out.append(row)
         number += len(lines)
-    return {"digest": digest.hexdigest(), "lines": number - 1, "blocks": out}
+    return {"digest": digest.hexdigest(), "lines": number - 1, "blocks": out, "keep": sorted(keep)}
 
 
 def _answered(positions, record_order, kept_agent):
@@ -129,9 +116,10 @@ def _is_result(record):
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
-def apply_ranges(session_path, digest, ranges, dry_run=False):
+def apply_ranges(session_path, digest, ranges, dry_run=False, keep=()):
     """Delete the lines in `ranges` ([[first, last], ...], numbers from `rows`). -> stats"""
     objects = load_session(session_path)
+    keep = set(keep)
     current = rows(objects, session_path)
     if current["digest"] != digest:
         raise ValueError("the conversation changed since it was read")
@@ -148,7 +136,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
         for offset, line in enumerate(lines):
             if number + offset not in drop:
                 kept.append(line)
-            elif first is None or offset < first or line.strip().startswith("</persisted-range>"):
+            elif first is None or record.get("uuid") in keep or offset < first or line.strip().startswith("</persisted-range>"):
                 refused += 1
                 kept.append(line)
             else:
@@ -186,7 +174,7 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
     speaking = {r["uuid"] for r in order if r.get("type") == "assistant" and r.get("uuid") not in empty
                 and any(isinstance(b, dict) and b.get("type") in ("text", "tool_use")
                         for b in (r.get("message") or {}).get("content") or [])}
-    stubs = [i for i, r in enumerate(order) if r.get("type") == "user" and _only_stubs(r)]
+    stubs = [i for i, r in enumerate(order) if r.get("type") == "user" and r.get("uuid") not in keep and _only_stubs(r)]
     answered = _answered(stubs, order, speaking)
     orphans = {order[i]["uuid"] for i in stubs if i not in answered}
 

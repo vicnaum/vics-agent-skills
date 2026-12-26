@@ -308,7 +308,7 @@ def run_command(args):
     return result
 
 
-def _mail_pass(args, objects, *, undo=None, before=None):
+def _mail_pass(args, objects, *, undo=None, before=None, keep=()):
     from lib.strip_mail import strip_mail
     from lib.chain import save_session
     from lib.fork import write_state
@@ -316,7 +316,7 @@ def _mail_pass(args, objects, *, undo=None, before=None):
     if isinstance(agents, list):
         agents = {a["name"]: a for a in agents}
     stats, changed, history = strip_mail(objects, args.session, args.mail_keep_hours, args.mail_keep_each, agents,
-                                      undo=undo, before=before)
+                                      undo=undo, before=before, keep=keep)
     if not args.dry_run:
         if changed:
             save_session(args.session, objects, create_backup=False)
@@ -341,16 +341,23 @@ def _json_strip_preview(args, objects, before):
             result["tool_lengths"] = [len(row["text"]) for row in inline_outputs(objects, args.preview_min_chars)]
         except Exception as exc:
             result["tool_error"] = str(exc)
+    from lib.keep_range import for_args
+    kept = for_args(args, objects)
+    keep = kept["uuids"] if kept else ()
+    if kept:
+        result["kept"] = {k: kept[k] for k in ("prompts", "tokens", "from_pos")}
     undo = []
     if args.mail or args.preview_min_chars is not None:
-        result["mail"] = _mail_pass(args, objects, undo=undo, before=before)
+        result["mail"] = _mail_pass(args, objects, undo=undo, before=before, keep=keep)
     common = dict(dry_run=True, preview_objects=objects)
     bounds = dict(from_pos=args.from_pos, to_pos=args.to_pos)
+    if kept and kept["from_pos"] is not None:
+        bounds["to_pos"] = kept["from_pos"] - 1 if args.to_pos is None else min(args.to_pos, kept["from_pos"] - 1)
     tools = strip_tools(args.session, only_inputs=args.only_inputs, only_results=args.only_results,
                         tool_names=[t.strip() for t in args.tools.split(",")] if args.tools else None,
                         keep_last_lines=args.keep_last_lines, **bounds, **common)
     thinking = strip_thinking(args.session, **bounds, **common)
-    attachments = {} if args.keep_attachments else strip_attachments(args.session, **common)
+    attachments = {} if args.keep_attachments else strip_attachments(args.session, **common, keep=keep)
     result["tokens_saved"] = sum(s.get("est_tokens_saved", 0) for s in (tools, thinking, attachments))
     if undo:
         with_mail = compute_active_chain_tokens(objects)
@@ -526,10 +533,15 @@ def cmd_strip_all(args):
     if args.tools:
         tools = [t.strip() for t in args.tools.split(",")]
 
+    from lib.keep_range import for_args
+    kept = for_args(args)
+    keep = kept["uuids"] if kept else ()
+    if kept and kept["from_pos"] is not None:
+        args.to_pos = kept["from_pos"] - 1 if args.to_pos is None else min(args.to_pos, kept["from_pos"] - 1)
     mail = None
     if args.mail:
         from lib.chain import load_session
-        mail = _mail_pass(args, load_session(args.session))
+        mail = _mail_pass(args, load_session(args.session), keep=keep)
         print(f"Mail: {mail['count']} messages, {mail['tokens_saved']:,} estimated tokens saved")
     tool_stats = strip_tools(
         args.session,
@@ -562,13 +574,17 @@ def cmd_strip_all(args):
             args.session,
             dry_run=args.dry_run,
             no_backup=True,  # already backed up above
+            keep=keep,
         )
 
     _reset_usage_after_strip(args.session, args.dry_run,
                              enabled=not getattr(args, "no_usage_reset", False),
                              calibration=getattr(args, "_calibration", None))
     saved = sum(s.get("est_tokens_saved", 0) for s in (tool_stats, thinking_stats, attachment_stats))
-    return {"tokens_saved": saved + mail["tokens_saved"], "mail": mail} if mail else {"tokens_saved": saved}
+    result = {"tokens_saved": saved + mail["tokens_saved"], "mail": mail} if mail else {"tokens_saved": saved}
+    if kept:
+        result["kept"] = {k: kept[k] for k in ("prompts", "tokens")}
+    return result
 
 
 def cmd_reset_usage(args):
@@ -646,7 +662,10 @@ def cmd_trim_rows(args):
     """Numbered dialogue lines for an outside reader that decides what to delete."""
     from lib.chain import load_session
     from lib.trim_lines import rows
-    result = rows(load_session(args.session), args.session)
+    from lib.keep_range import for_args
+    objects = load_session(args.session)
+    kept = for_args(args, objects)
+    result = rows(objects, args.session, kept["uuids"] if kept else ())
     print(f"{result['lines']} dialogue lines in {len(result['blocks'])} blocks")
     return result
 
@@ -656,7 +675,7 @@ def cmd_trim_apply(args):
     from lib.trim_lines import apply_ranges
     spec = json.loads(Path(args.ranges_file).read_text(encoding="utf-8"))
     _prepare_target(args, "trim-apply")
-    stats = apply_ranges(args.session, spec["digest"], spec["ranges"], dry_run=args.dry_run)
+    stats = apply_ranges(args.session, spec["digest"], spec["ranges"], dry_run=args.dry_run, keep=spec.get("keep") or ())
     _reset_usage_after_strip(args.session, args.dry_run, calibration=getattr(args, "_calibration", None))
     print(f"Deleted {stats['deleted_lines']} lines; {stats['refused_lines']} protected lines stayed.")
     return stats
@@ -938,6 +957,7 @@ def add_tool_filter_args(parser):
 
 
 def main():
+    from lib.keep_range import prompts_arg
     parser = argparse.ArgumentParser(
         prog="stripper",
         description="Session Stripper — CLI tool for trimming Claude Code sessions that hit 'Prompt is too long'",
@@ -1004,6 +1024,9 @@ def main():
                                   "re-sent on every request; dropped by default)")
     p_strip_all.add_argument("--preview-min-chars", type=int,
                              help="Include dialogue and tool lengths in a fresh JSON dry run")
+    p_strip_all.add_argument("--keep-prompts", type=prompts_arg, metavar="N|auto",
+                             help="Leave everything from the user's Nth last prompt on untouched: words, tool calls, "
+                                  "thinking and mail (auto: up to 3 prompts, as many as fit 100k tokens)")
     p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
     p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
     p_strip_all.add_argument("--mail-keep-each", type=int, default=3)
@@ -1018,6 +1041,7 @@ def main():
     p_trim_rows = subparsers.add_parser("trim-rows", help="Number the dialogue lines (use --json)")
     p_trim_rows.add_argument("session")
     p_trim_rows.set_defaults(func=cmd_trim_rows)
+    p_trim_rows.add_argument("--keep-prompts", type=prompts_arg, metavar="N|auto")
     p_trim_apply = subparsers.add_parser("trim-apply", help="Delete dialogue lines named by a ranges file")
     add_common_args(p_trim_apply)
     add_fork_args(p_trim_apply)

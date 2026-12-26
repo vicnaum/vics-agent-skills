@@ -137,6 +137,7 @@ def _stripper(command, path, *flags, timeout=300):
 
 
 MAIL_PREVIEW = True
+KEEP_PROMPTS = True      # strip_all, slim_preview and trim_rows can leave the newest prompts untouched
 
 
 def _strip_all(path, flags, agents):
@@ -148,8 +149,12 @@ def _strip_all(path, flags, agents):
         return _stripper("strip-all", path, *flags, "--mail-agents", f.name)
 
 
-def strip_all(path, *, dry_run=False, mail=False, agents=None):
-    flags = ("--new-fork", "--dry-run") if dry_run else ("--new-fork",)
+def _keep(prompts):
+    return ("--keep-prompts", str(prompts)) if prompts else ()
+
+
+def strip_all(path, *, dry_run=False, mail=False, agents=None, keep_prompts=0):
+    flags = (("--new-fork", "--dry-run") if dry_run else ("--new-fork",)) + _keep(keep_prompts)
     if mail:
         flags += ("--mail",)
     data = _strip_all(path, flags, agents if mail else None)
@@ -201,18 +206,18 @@ def collapse(path, end, summary=None):
     _stripper("apply", path, timeout=900)
 
 
-def trim_rows(path):
+def trim_rows(path, *, keep_prompts=0):
     """The numbered dialogue lines of a transcript: {"digest", "lines", "blocks"}."""
-    data = _stripper("trim-rows", path)
+    data = _stripper("trim-rows", path, *_keep(keep_prompts))
     if not isinstance(data.get("digest"), str) or not isinstance(data.get("blocks"), list):
         raise RuntimeError("stripper returned no dialogue lines")
     return data
 
 
-def trim_apply(path, digest, ranges):
+def trim_apply(path, digest, ranges, *, keep=()):
     """Delete those dialogue lines in a fork nobody has resumed yet."""
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as file:
-        json.dump({"digest": digest, "ranges": ranges}, file)
+        json.dump({"digest": digest, "ranges": ranges, "keep": list(keep)}, file)
         file.flush()
         data = _stripper("trim-apply", path, "--ranges-file", file.name, timeout=900)
     if Path(data["path"]).resolve() != Path(path).expanduser().resolve():
@@ -226,9 +231,9 @@ def verify(path):
         raise RuntimeError("stripper did not verify the transcript")
 
 
-def slim_preview(path, min_chars, *, agents=None):
+def slim_preview(path, min_chars, *, agents=None, keep_prompts=0):
     """Get all Slim inputs from one read of the original session."""
-    data = _strip_all(path, ("--new-fork", "--dry-run", "--preview-min-chars", str(min_chars)), agents)
+    data = _strip_all(path, ("--new-fork", "--dry-run", "--preview-min-chars", str(min_chars), *_keep(keep_prompts)), agents)
     if (type(data.get("tokens_saved")) is not int or not isinstance(data.get("chain"), list)
             or ("tool_error" not in data and not isinstance(data.get("tool_lengths"), list))):
         raise RuntimeError("stripper returned an incomplete Slim preview")

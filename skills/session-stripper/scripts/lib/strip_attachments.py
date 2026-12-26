@@ -99,7 +99,7 @@ def list_attachments(session_path):
 
 def strip_attachments(session_path, dry_run=False, no_backup=False,
                       types=None, keep_recent=None, drop_all=False,
-                      include_free=False, policy=None, *, preview_objects=None):
+                      include_free=False, policy=None, *, preview_objects=None, keep=()):
     """Drop superseded attachments, re-parenting their children.
 
     Parameters:
@@ -154,6 +154,8 @@ def strip_attachments(session_path, dry_run=False, no_backup=False,
             candidates = objs[:-keep_n] if keep_n else list(objs)
 
         for obj in candidates:
+            if obj.get("uuid") in keep:
+                continue
             if not include_free and envelope_rendered_chars(obj) == 0:
                 # Renders to nothing: dropping it buys no context, and every
                 # deletion is one more chain rewire. Skip it.

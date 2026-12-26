@@ -208,7 +208,7 @@ def timestamp(record):
         return None
 
 
-def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before=None):
+def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before=None, keep=()):
     """Edit in memory. Preview can undo just the mail edits to price both Strip choices."""
     chain = active_records(objects)
     end = next((t for t in map(timestamp, reversed(objects)) if t is not None), None)
@@ -277,6 +277,9 @@ def strip_mail(objects, path, hours=6, each=3, agents=None, *, undo=None, before
         before = compute_active_chain_tokens(objects)
     changes, newest, decisions = {}, None, {}
     for r, owner, key, m, ping, duplicate in items:
+        if r.get("uuid") in keep:
+            decisions.setdefault(m.raw, False)
+            continue
         field = (id(owner), key)
         if field not in changes:
             changes[field] = (r, owner, key, [])
