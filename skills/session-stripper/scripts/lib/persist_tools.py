@@ -6,10 +6,10 @@ from pathlib import Path
 
 from .chain import (
     build_uuid_index,
-    compact_relink,
     estimate_tokens,
     load_session,
     resolve_range,
+    restored_records,
     save_session,
     session_model,
     walk_active_chain,
@@ -121,18 +121,9 @@ def _content_to_text(content):
 
 
 def _restored_tool_records(objects, chain):
-    """Include parallel assistant blocks and results Claude restores off the parent chain."""
-    def message_id(obj):
-        return (obj.get("message") or {}).get("id")
-
-    chain_ids = {obj["uuid"] for obj in chain}
-    groups = {message_id(obj) for obj in chain if obj.get("type") == "assistant"} - {None}
-    dropped = compact_relink(objects)["dropped"]
-    records = [obj for obj in objects if obj.get("uuid") not in dropped and not obj.get("isSidechain")]
-    assistants = {obj["uuid"] for obj in records if obj.get("type") == "assistant" and obj.get("uuid")
-                  and (obj["uuid"] in chain_ids or message_id(obj) in groups)}
-    return [obj for obj in records if obj.get("uuid") in chain_ids or obj.get("uuid") in assistants
-            or (obj.get("type") == "user" and obj.get("parentUuid") in assistants)]
+    """The chain in file order, with the parallel calls and results Claude restores off it."""
+    wanted = {obj["uuid"] for obj in chain} | {obj["uuid"] for _, obj in restored_records(objects, chain)}
+    return [obj for obj in objects if obj.get("uuid") in wanted]
 
 
 def tool_outputs(session_path, min_chars):

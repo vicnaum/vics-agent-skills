@@ -6,6 +6,7 @@ from .chain import (
     load_session,
     remove_objects_and_rewire,
     resolve_range,
+    restored_records,
     save_session,
     walk_active_chain,
     wrapped_thinking_text,
@@ -40,9 +41,12 @@ def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, 
         if uid is not None:
             target_uuids.add(uid)
 
-    # Everything reachable from the leaf. Anything outside it is off-chain:
+    # Everything reachable from the leaf, plus the parallel parts of its messages. Anything outside is off-chain:
     # sidechain/subagent turns, and branches abandoned by an edit or rewind.
     chain_uuids = {o.get("uuid") for o in chain if o.get("uuid") is not None}
+    restored = restored_records(objects, chain)
+    chain_uuids |= {r["uuid"] for _, r in restored}
+    target_uuids |= {r["uuid"] for pos, r in restored if start <= pos <= end}
 
     thinking_cleared = 0
     messages_affected = 0

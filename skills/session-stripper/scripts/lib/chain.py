@@ -264,6 +264,39 @@ def walk_active_chain(objects, uuid_index=None, relink=None, *, leaf_uuid=None):
     return chain
 
 
+def restored_records(objects, chain, relink=None):
+    """[(chain position, record)] that Claude Code sends although they are not on the parentUuid chain.
+
+    Parallel tool calls branch: one API message is written as several assistant records, and every result hangs
+    under its own call. The parent walk follows a single branch, but on load CC puts the other calls of that
+    message and their results back into the request. They cost context like the chain itself (one session: 241
+    results, 24 screenshots, which made every strip look useless). Position: that of the message's last record
+    on the chain."""
+    def message_id(obj):
+        msg = obj.get("message")
+        return msg.get("id") if isinstance(msg, dict) else None
+
+    position = {obj["uuid"]: i for i, obj in enumerate(chain) if obj.get("uuid")}
+    groups = {message_id(obj): i for i, obj in enumerate(chain) if obj.get("type") == "assistant"}
+    groups.pop(None, None)
+    if not groups:
+        return []
+    dropped = (relink or compact_relink(objects))["dropped"]
+    loose = [obj for obj in objects if obj.get("type") in ("user", "assistant") and not obj.get("isSidechain")
+             and obj.get("uuid") and obj["uuid"] not in position and obj["uuid"] not in dropped]
+    calls = {uid: i for uid, i in position.items() if chain[i].get("type") == "assistant"}
+    calls.update((obj["uuid"], groups[message_id(obj)]) for obj in loose
+                 if obj["type"] == "assistant" and message_id(obj) in groups)
+
+    def is_result(obj):
+        content = _obj_content(obj)
+        return isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return [(calls[obj["uuid"] if obj["type"] == "assistant" else obj["parentUuid"]], obj) for obj in loose
+            if (obj["uuid"] in calls if obj["type"] == "assistant"
+                else obj.get("parentUuid") in calls and is_result(obj))]
+
+
 def resolve_range(chain, from_pos=None, to_pos=None):
     """Resolve --from/--to into valid chain indices (inclusive). Clamp to valid range."""
     start = from_pos if from_pos is not None else 0
@@ -546,7 +579,7 @@ def compute_active_chain_tokens(objects, uuid_index=None, factor=None):
     """
     chain = walk_active_chain(objects, uuid_index)
     tier = tier_for_model(session_model(chain))
-    text_chars, image_tokens = _prompt_parts(chain, tier)
+    text_chars, image_tokens = _prompt_parts(chain + [r for _, r in restored_records(objects, chain)], tier)
     return round(estimate_tokens(text_chars) * (factor or 1.0)) + image_tokens
 
 
@@ -612,6 +645,7 @@ def calibration(objects, uuid_index=None):
     """
     chain = walk_active_chain(objects, uuid_index)
     tier = tier_for_model(session_model(chain))
+    restored = restored_records(objects, chain)
     for i in range(len(chain) - 1, -1, -1):
         obj = chain[i]
         msg = obj.get("message") if obj.get("type") == "assistant" else None
@@ -628,7 +662,8 @@ def calibration(objects, uuid_index=None):
         while (mid and start > 0 and chain[start - 1].get("type") == "assistant"
                and (chain[start - 1].get("message") or {}).get("id") == mid):
             start -= 1
-        text_chars, image_tokens = _prompt_parts(chain[:start], tier)
+        text_chars, image_tokens = _prompt_parts(
+            chain[:start] + [r for pos, r in restored if pos < start], tier)
         text_est = estimate_tokens(text_chars)
         if text_est <= 0:
             return None

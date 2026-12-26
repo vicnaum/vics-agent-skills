@@ -14,7 +14,7 @@ import json
 # would inflate the context saving the caller thinks they got.
 TOOL_USE_RESULT_PLACEHOLDER = "[stripped by session-stripper]"
 
-from .chain import (load_session, build_uuid_index, walk_active_chain, resolve_range,
+from .chain import (load_session, build_uuid_index, walk_active_chain, resolve_range, restored_records,
                     save_session, estimate_tokens, session_model)
 from .image_tokens import content_image_stats, tier_for_model
 
@@ -110,6 +110,8 @@ def strip_tools(session_path, dry_run=False, no_backup=False,
 
     start, end = resolve_range(chain, from_pos, to_pos)
     target_uuids = {chain[i]["uuid"] for i in range(start, end + 1)}
+    # Parallel calls and results off the parent chain are sent too.
+    target_uuids |= {r["uuid"] for pos, r in restored_records(objects, chain) if start <= pos <= end}
     tier = tier_for_model(session_model(chain))
 
     # Build tool_use_id -> tool_name mapping from the entire session

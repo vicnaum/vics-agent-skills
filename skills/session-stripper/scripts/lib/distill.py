@@ -9,7 +9,7 @@ from collections import Counter
 
 from .analyze import _extract_text_from_content, health_check
 from .chain import (build_uuid_index, calibration, compute_active_chain_tokens, count_content_chars,
-                    estimate_tokens, load_session, obj_image_tokens, reset_usage_metadata,
+                    estimate_tokens, load_session, obj_image_tokens, reset_usage_metadata, restored_records,
                     save_session, session_model, walk_active_chain)
 from .compact_range import compact_range
 from .fork import fork_session
@@ -70,7 +70,7 @@ def _tool_spans(chain):
     return deltas
 
 
-def _turn_rows(chain, factor, tier, start, end, preview, noise_positions):
+def _turn_rows(chain, factor, tier, start, end, preview, noise_positions, restored=()):
     first, last = chain[start], chain[end - 1]
     sizes = dict.fromkeys(TOKEN_KEYS, 0)
     assistant_groups = {}
@@ -93,6 +93,13 @@ def _turn_rows(chain, factor, tier, start, end, preview, noise_positions):
                 group["has_tool"] |= bool(chars["tool_use"])
         else:
             sizes["user"] += tokens
+    for pos, record in restored:        # parallel calls and results that sit beside the chain
+        if start <= pos < end:
+            chars = count_content_chars(record)
+            sizes["thinking"] += round(estimate_tokens(chars["thinking"]) * factor)
+            sizes["tools"] += round(estimate_tokens(chars["tool_use"] + chars["tool_result"]) * factor)
+            sizes["assistant_mid"] += round(estimate_tokens(chars["text"] + chars["other"]) * factor)
+            sizes["images"] += obj_image_tokens(record, tier)
     # Claude may emit a tool preamble and its tool_use in separate records
     # with the same API message ID. Count that entire group as mid-turn text.
     final = next((g for g in reversed(assistant_groups.values()) if g["text"] and not g["has_tool"]), None)
@@ -105,9 +112,10 @@ def _turn_rows(chain, factor, tier, start, end, preview, noise_positions):
             "last_notice_uuid": chain[noise_positions[-1]]["uuid"] if noise_positions else None}
 
 
-def _turns(chain, factor):
+def _turns(chain, factor, records=()):
     tier = tier_for_model(session_model(chain))
     deltas = _tool_spans(chain)
+    restored = restored_records(records, chain) if records else ()
     turns, start, preview, notices, active = [], None, "", [], 0
     for pos, record in enumerate(chain):
         active += deltas[pos]
@@ -119,10 +127,10 @@ def _turns(chain, factor):
             notices.append(pos)
             continue
         if start is not None:
-            turns.append(_turn_rows(chain, factor, tier, start, pos, preview, notices))
+            turns.append(_turn_rows(chain, factor, tier, start, pos, preview, notices, restored))
         start, preview, notices = pos, next_preview, [pos] if noise else []
     if start is not None:
-        turns.append(_turn_rows(chain, factor, tier, start, len(chain), preview, notices))
+        turns.append(_turn_rows(chain, factor, tier, start, len(chain), preview, notices, restored))
     keys = {key: key.replace("-", "") for r in turns for key in (r["first_uuid"], r["last_notice_uuid"]) if key}
     counts = Counter(key[:8] for key in keys.values())
     ids = {uid: "#" + (key[:8] if counts[key[:8]] == 1 else key) for uid, key in keys.items()}
@@ -180,7 +188,7 @@ def _source(path, end, leaf):
     if chain[-1]["uuid"] != normal[-1]["uuid"]:
         # A native rewind can leave later attempts in the append-only file.
         # Publish only the selected branch, and reduce from the same chain we sized.
-        active = {r["uuid"] for r in chain}
+        active = {r["uuid"] for r in chain} | {r["uuid"] for _, r in restored_records(records, chain)}
         records = [r for r in records if r.get("uuid") in active or "uuid" not in r]
     return records, chain, hashlib.sha256(prefix).hexdigest()
 
@@ -188,7 +196,7 @@ def _source(path, end, leaf):
 def size_map(path, end=None, leaf=None, free=None, retained=(), retained_ends=()):
     records, chain, digest = _source(path, end, leaf)
     factor = (calibration(records) or {}).get("factor", 1.0)
-    turns = _turns(chain, factor)
+    turns = _turns(chain, factor, records)
     continuation = 0
     for old, new in zip(retained, turns):
         if (old != new["first_uuid"] or
@@ -206,7 +214,7 @@ def build_ranges(path, end, leaf, digest, epochs, title, tail=None):
     if actual != digest:
         raise ValueError("the original transcript changed since Smart distill started")
     factor = (calibration(records) or {}).get("factor", 1.0)
-    turns = _turns(chain, factor)
+    turns = _turns(chain, factor, records)
     last_by_uuid = {r["last_uuid"]: r for r in turns}
     ranges, next_turn = [], 0
     for epoch in epochs:
