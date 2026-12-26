@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import CC_VERSION, assert_chain_valid  # noqa: E402
 
-from lib.chain import load_session, walk_active_chain  # noqa: E402
+from lib.chain import load_session, restored_records, walk_active_chain  # noqa: E402
 from lib.trim_lines import apply_ranges, rows  # noqa: E402
 
 STRIPPER = Path(__file__).resolve().parents[1] / "scripts" / "stripper.py"
@@ -39,6 +39,7 @@ def text(t):
     return [{"type": "text", "text": t}]
 
 
+SID = "11111111-1111-4111-8111-111111111111"
 HUMAN = {"origin": {"kind": "human"}, "promptSource": "typed"}
 
 
@@ -98,11 +99,11 @@ class TrimLines(unittest.TestCase):
         self.assertEqual([c for _, c in spoken(path)], ["Check it.", ["tool_use"], ["tool_result"], ["Fine."]])
 
     def test_an_earlier_summary_keeps_its_frame(self):
-        marker = '<persisted-range from="0" to="9" count="10">\nSaved to: x/persisted/message (10 files)\nSummary: one\ntwo\n</persisted-range>'
+        marker = '<persisted-range from="0" to="9" count="10">\nSaved to: ' + SID + '/persisted/message (10 files)\nSummary: one\ntwo\n</persisted-range>'
         path = session([("user", marker, HUMAN), ("assistant", text("Ok."), {})])
         stats = trim(path, [1, 5])
         self.assertEqual((stats["deleted_lines"], stats["refused_lines"]), (2, 3))
-        self.assertEqual(spoken(path)[0][1], '<persisted-range from="0" to="9" count="10">\nSaved to: x/persisted/message (10 files)\n</persisted-range>')
+        self.assertEqual(spoken(path)[0][1], '<persisted-range from="0" to="9" count="10">\nSaved to: ' + SID + '/persisted/message (10 files)\n</persisted-range>')
 
     def test_removed_mail_goes_with_the_answer_to_it(self):
         peer = {"origin": {"kind": "peer"}}
@@ -118,6 +119,43 @@ class TrimLines(unittest.TestCase):
         self.assertEqual([c for _, c in spoken(path)][:4], ["Go on.", ["Started."], stub, ["The test failed: 3 of 9."]])
         self.assertIn("<agent-mail-summary>", spoken(path)[4][1])
         assert_chain_valid(path)
+
+    def test_a_marker_the_user_typed_is_his_text(self):
+        path = session([("user", "<persisted-range>\nwhat is this?\nkeep me", HUMAN), ("assistant", text("A marker."), {})])
+        before = spoken(path)
+        self.assertEqual(trim(path, [2, 3])["refused_lines"], 2)
+        self.assertEqual(spoken(path), before)
+
+    def test_only_delivered_stubs_can_go(self):
+        for content, extra in (("[automatic ping]", HUMAN), ("[automatic ping]", {})):
+            path = session([("user", "Go on.", HUMAN), ("assistant", text("Started."), {}), ("user", content, extra),
+                            ("assistant", text("ok"), {}), ("user", "Bye.", HUMAN), ("assistant", text("Bye."), {})])
+            trim(path, [4, 4])
+            self.assertIn(("user", content), spoken(path))
+
+    def test_a_result_beside_blank_text_stays(self):
+        path = session([("user", "Go on.", HUMAN), ("assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}], {}),
+                        ("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}, {"type": "text", "text": " "}], {}),
+                        ("assistant", text("ok"), {}), ("user", "Bye.", HUMAN), ("assistant", text("Bye."), {})])
+        trim(path, [2, 2])
+        self.assertEqual([c for _, c in spoken(path)][1:3], [["tool_use"], ["tool_result", " "]])
+
+    def test_parallel_calls_beside_the_chain_survive(self):
+        path = session([("user", "Go on.", HUMAN), ("assistant", text("Looking."), {}), ("user", "Bye.", HUMAN),
+                        ("assistant", text("Bye."), {})])
+        records = load_session(path)
+        call = {**records[1], "uuid": str(uuid.uuid4()), "parentUuid": records[1]["uuid"], "message": {
+            "role": "assistant", "id": records[1]["message"]["id"], "content": [{"type": "tool_use", "id": "t9", "name": "Bash", "input": {}}]}}
+        result = {**records[0], "uuid": str(uuid.uuid4()), "parentUuid": call["uuid"], "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": "x"}]}}
+        records[2:2] = [call, result]
+        path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+        chain = walk_active_chain(load_session(path))
+        self.assertEqual(len(restored_records(load_session(path), chain)), 2)
+        stats = trim(path, [2, 2])
+        self.assertEqual((stats["deleted_lines"], stats["refused_lines"]), (0, 1))
+        after = load_session(path)
+        self.assertEqual(len(restored_records(after, walk_active_chain(after))), 2)
 
     def test_refuses_a_changed_conversation_and_bad_ranges(self):
         path = session([("user", "Hi.", HUMAN), ("assistant", text("Hello."), {})])

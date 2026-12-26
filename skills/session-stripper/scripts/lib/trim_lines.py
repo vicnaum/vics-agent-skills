@@ -15,9 +15,12 @@ import re
 from .chain import (build_uuid_index, estimate_tokens, load_session, remove_objects_and_rewire, restored_records,
                     save_session, walk_active_chain)
 from .distill import _prompt
-from .strip_mail import PING, STUB
+from .strip_mail import PING, STUB, fields
 
-SUMMARY = re.compile(r"\A<persisted-range\b[^>]*>")
+# What compact_range writes, whole and exact. A marker carries the origin of the first record it replaced, often the
+# user's, so only this shape sets it apart from something the user typed or quoted.
+SUMMARY = re.compile(r'\A<persisted-range from="\d+" to="\d+" count="(\d+)">\n'
+                     r'Saved to: [0-9a-f-]{36}/persisted/message \(\1 files?\)\n(?:.*\n)?</persisted-range>\s*\Z', re.S)
 
 
 def _texts(record):
@@ -139,8 +142,17 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
             edits.setdefault(id(record), (record, {}))[1][index] = "\n".join(kept)
 
     order = list(_dialogue(objects))
+    before = _evidence(order)
+    # Claude restores parallel tool calls through a record of the same message on the chain: that record must stay.
+    beside = {(r.get("message") or {}).get("id") for _, r in
+              restored_records(objects, walk_active_chain(objects, build_uuid_index(objects)))
+              if r.get("type") == "assistant"} - {None}
     empty = set()
     for record, texts in edits.values():
+        if (record["message"].get("id") in beside and not any(t.strip() for t in texts.values())):
+            lost = sum(len(old.split("\n")) for i, old in _texts(record) if i in texts)
+            deleted, refused = deleted - lost, refused + lost
+            continue
         content = record["message"]["content"]
         if isinstance(content, str):
             record["message"] = {**record["message"], "content": texts[None]}
@@ -162,13 +174,40 @@ def apply_ranges(session_path, digest, ranges, dry_run=False):
     orphans = {order[i]["uuid"] for i in stubs if i not in answered}
 
     objects, removed, _, _ = remove_objects_and_rewire(objects, empty | orphans)
+    if _evidence(_dialogue(objects)) != before:
+        raise RuntimeError("the trim would lose more than the agent's lines; nothing was changed")
     if not dry_run:
         save_session(session_path, objects, create_backup=False)
     return {"deleted_lines": deleted, "refused_lines": refused, "removed_records": removed,
             "removed_mail_lines": len(orphans), "est_tokens_saved": estimate_tokens(chars)}
 
 
-def _only_stubs(record):
+def _evidence(records):
+    """What a trim must never change: every word the user typed, and every tool call and result, in order."""
+    out = []
+    for record in records:
+        content = (record.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result"):
+                out.append((block["type"], block.get("id") or block.get("tool_use_id")))
+        if _queued(record):
+            out.append(("queued", _queued(record)))
+        elif record.get("type") == "user" and not _is_result(record) and not _delivered(record):
+            out.extend(("user", text) for _, text in _texts(record) if text.strip() and not SUMMARY.match(text))
+    return out
+
+
+def _delivered(record):
+    """True when agent-chat brought every text of this record; its words alone are no evidence of that."""
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, list) and any(not isinstance(b, dict) or b.get("type") != "text" for b in content):
+        return False
     texts = _texts(record)
-    return bool(texts) and all(line.strip() == PING or STUB.fullmatch(line.strip()) for _, text in texts for line in text.split("\n")
-                               if line.strip())
+    return bool(texts) and sum(1 for _ in fields(record)) == len(texts)
+
+
+def _only_stubs(record):
+    if not _delivered(record):
+        return False
+    lines = [line.strip() for _, text in _texts(record) for line in text.split("\n") if line.strip()]
+    return bool(lines) and all(line == PING or STUB.fullmatch(line) for line in lines)
