@@ -271,11 +271,13 @@ def read_state(fork_path):
         return None
 
 
-def write_state(fork_path, source=None, source_size=None, calibration=None):
+def write_state(fork_path, source=None, source_size=None, calibration=None, mail_contacts=None):
     """Record (or refresh after a write) a fork's state. Fields not given are
     kept from the existing record."""
     fork_path = Path(fork_path).expanduser().absolute()
     state = read_state(fork_path) or {}
+    if mail_contacts is not None:
+        state["mail_contacts"] = mail_contacts
     if source is not None:
         state["source"] = str(Path(source).expanduser().absolute())
     if source_size is not None:

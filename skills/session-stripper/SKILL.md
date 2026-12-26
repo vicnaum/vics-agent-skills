@@ -67,7 +67,7 @@ python3 stripper.py apply     <session.jsonl>              # the one write to th
 
 ## Restarting into the stripped session (respawn)
 
-> **If sess is running, slim through it.** `sess slim me` (your own session) or `sess slim <agent-name|session-id>` (another one) does the whole job in one place: it waits until the session is idle (your own session: after this turn ends), stops it and checks the old process is gone, forks it smaller, resumes the fork in the same account, and moves the agent-chat name, workers and keep-warm. The new copy gets one message to continue, and sess shows a "slimmed by" divider. Options: `--mode strip|offload|distill|smart`, `--keep N`, `--by <your name>`. Exit code 3 means sess isn't running here: then do it by hand as below. Never slim a session by hand while sess is running: two slims of one session leave two live copies that fight over its agent-chat name.
+> **If sess is running, slim through it.** `sess slim me` (your own session) or `sess slim <agent-name|session-id>` (another one) does the whole job in one place: it waits until the session is idle (your own session: after this turn ends), stops it and checks the old process is gone, forks it smaller, resumes the fork in the same account, and moves the agent-chat name, workers and keep-warm. The new copy gets one message to continue, and sess shows a "slimmed by" divider. Options: `--mode strip|stripmail|offload|distill|smart`, `--keep N`, `--by <your name>`. Exit code 3 means sess isn't running here: then do it by hand as below. Never slim a session by hand while sess is running: two slims of one session leave two live copies that fight over its agent-chat name.
 
 The running CLI keeps its pre-strip context until it restarts into the stripped file. The **`respawn` skill** quits the CLI and relaunches it for a session stripping itself:
 
@@ -93,6 +93,11 @@ python3 <skill-dir>/scripts/stripper.py analyze <session.jsonl>
 # Strip all tool content + thinking (most common — frees 60-90% of context).
 # Writes a fork and prints `claude -r <newSessionId>`; the original is untouched.
 python3 <skill-dir>/scripts/stripper.py strip-all <session.jsonl>
+
+# Also shorten older agent-chat deliveries on the active chain, keeping the
+# last six hours and three per sender. Keep the sources and fork sidecars.
+python3 <skill-dir>/scripts/stripper.py strip-all <session.jsonl> --mail --new-fork
+python3 <skill-dir>/scripts/stripper.py show-mail <fork.jsonl> <id>
 
 # Strip only specific tools, keep last 3 lines of results
 python3 <skill-dir>/scripts/stripper.py strip-tools <session.jsonl> --tools Bash,Read --only-results --keep-last-lines 3

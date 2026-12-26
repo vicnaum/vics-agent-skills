@@ -308,11 +308,31 @@ def run_command(args):
     return result
 
 
-def _json_strip_preview(args, objects):
-    """Fresh fork preview: no calibration, temporary fork or human-only reports.
-    Each pass must count the original records. Tools edits blocks even in dry
-    runs, so run it last and discard the parsed session immediately afterwards.
-    """
+def _mail_pass(args, objects, *, undo=None, before=None):
+    from lib.strip_mail import strip_mail
+    from lib.chain import save_session
+    from lib.fork import write_state
+    agents = json.loads(Path(args.mail_agents).read_text()) if args.mail_agents else None
+    if isinstance(agents, list):
+        agents = {a["name"]: a for a in agents}
+    stats, changed, history = strip_mail(objects, args.session, args.mail_keep_hours, args.mail_keep_each, agents,
+                                      undo=undo, before=before)
+    if not args.dry_run:
+        if changed:
+            save_session(args.session, objects, create_backup=False)
+        if history and getattr(args, "_fork_result", None):
+            write_state(args.session, mail_contacts=history)
+    return stats
+
+
+def cmd_show_mail(args):
+    from lib.strip_mail import show_mail
+    print(show_mail(args.session, args.id))
+
+
+def _json_strip_preview(args, objects, before):
+    """Run the passes on disposable records in the same order as a fresh fork."""
+    from lib.chain import compute_active_chain_tokens
     result = {}
     if args.preview_min_chars is not None:
         from lib.persist_tools import inline_outputs
@@ -321,14 +341,24 @@ def _json_strip_preview(args, objects):
             result["tool_lengths"] = [len(row["text"]) for row in inline_outputs(objects, args.preview_min_chars)]
         except Exception as exc:
             result["tool_error"] = str(exc)
+    undo = []
+    if args.mail or args.preview_min_chars is not None:
+        result["mail"] = _mail_pass(args, objects, undo=undo, before=before)
     common = dict(dry_run=True, preview_objects=objects)
-    attachments = {} if args.keep_attachments else strip_attachments(args.session, **common)
-    common.update(from_pos=args.from_pos, to_pos=args.to_pos)
-    thinking = strip_thinking(args.session, **common)
+    bounds = dict(from_pos=args.from_pos, to_pos=args.to_pos)
     tools = strip_tools(args.session, only_inputs=args.only_inputs, only_results=args.only_results,
                         tool_names=[t.strip() for t in args.tools.split(",")] if args.tools else None,
-                        keep_last_lines=args.keep_last_lines, **common)
+                        keep_last_lines=args.keep_last_lines, **bounds, **common)
+    thinking = strip_thinking(args.session, **bounds, **common)
+    attachments = {} if args.keep_attachments else strip_attachments(args.session, **common)
     result["tokens_saved"] = sum(s.get("est_tokens_saved", 0) for s in (tools, thinking, attachments))
+    if undo:
+        with_mail = compute_active_chain_tokens(objects)
+        for owner, key, old in reversed(undo):
+            owner[key] = old
+        plain = compute_active_chain_tokens(objects)
+        result["mail"]["tokens_saved"] = plain - with_mail
+        result["tokens_saved"] = before - (with_mail if args.mail else plain)
     return result
 
 
@@ -350,7 +380,7 @@ def run_json(args):
                 from lib.pending import is_pending
                 if args.in_place or is_pending(Path(source)):
                     raise ValueError("--new-fork requires a non-pending session and fork mode")
-                result.update(_json_strip_preview(args, objects))
+                result.update(_json_strip_preview(args, objects, before))
             else:
                 if measure:
                     del objects
@@ -496,6 +526,11 @@ def cmd_strip_all(args):
     if args.tools:
         tools = [t.strip() for t in args.tools.split(",")]
 
+    mail = None
+    if args.mail:
+        from lib.chain import load_session
+        mail = _mail_pass(args, load_session(args.session))
+        print(f"Mail: {mail['count']} messages, {mail['tokens_saved']:,} estimated tokens saved")
     tool_stats = strip_tools(
         args.session,
         dry_run=args.dry_run,
@@ -532,7 +567,8 @@ def cmd_strip_all(args):
     _reset_usage_after_strip(args.session, args.dry_run,
                              enabled=not getattr(args, "no_usage_reset", False),
                              calibration=getattr(args, "_calibration", None))
-    return {"tokens_saved": sum(s.get("est_tokens_saved", 0) for s in (tool_stats, thinking_stats, attachment_stats))}
+    saved = sum(s.get("est_tokens_saved", 0) for s in (tool_stats, thinking_stats, attachment_stats))
+    return {"tokens_saved": saved + mail["tokens_saved"], "mail": mail} if mail else {"tokens_saved": saved}
 
 
 def cmd_reset_usage(args):
@@ -948,7 +984,16 @@ def main():
                                   "re-sent on every request; dropped by default)")
     p_strip_all.add_argument("--preview-min-chars", type=int,
                              help="Include dialogue and tool lengths in a fresh JSON dry run")
+    p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
+    p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
+    p_strip_all.add_argument("--mail-keep-each", type=int, default=3)
+    p_strip_all.add_argument("--mail-agents", help="JSON agent names, tasks and states")
     p_strip_all.set_defaults(func=cmd_strip_all)
+
+    p_mail = subparsers.add_parser("show-mail", help="Read an original mail from the source chain")
+    p_mail.add_argument("session")
+    p_mail.add_argument("id")
+    p_mail.set_defaults(func=cmd_show_mail)
 
     # reset-usage — fix CC's context gauge without stripping anything
     p_reset_usage = subparsers.add_parser(

@@ -136,9 +136,23 @@ def _stripper(command, path, *flags, timeout=300):
     return data
 
 
-def strip_all(path, *, dry_run=False):
+MAIL_PREVIEW = True
+
+
+def _strip_all(path, flags, agents):
+    if agents is None:
+        return _stripper("strip-all", path, *flags)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as f:
+        json.dump(agents, f)
+        f.flush()
+        return _stripper("strip-all", path, *flags, "--mail-agents", f.name)
+
+
+def strip_all(path, *, dry_run=False, mail=False, agents=None):
     flags = ("--new-fork", "--dry-run") if dry_run else ("--new-fork",)
-    data = _stripper("strip-all", path, *flags)
+    if mail:
+        flags += ("--mail",)
+    data = _strip_all(path, flags, agents if mail else None)
     if dry_run:
         if type(data.get("tokens_saved")) is not int:
             raise RuntimeError("stripper estimate returned no token savings")
@@ -193,9 +207,9 @@ def verify(path):
         raise RuntimeError("stripper did not verify the transcript")
 
 
-def slim_preview(path, min_chars):
+def slim_preview(path, min_chars, *, agents=None):
     """Get all Slim inputs from one read of the original session."""
-    data = _stripper("strip-all", path, "--new-fork", "--dry-run", "--preview-min-chars", str(min_chars))
+    data = _strip_all(path, ("--new-fork", "--dry-run", "--preview-min-chars", str(min_chars)), agents)
     if (type(data.get("tokens_saved")) is not int or not isinstance(data.get("chain"), list)
             or ("tool_error" not in data and not isinstance(data.get("tool_lengths"), list))):
         raise RuntimeError("stripper returned an incomplete Slim preview")

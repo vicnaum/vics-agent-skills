@@ -16,7 +16,7 @@ park <session> [--notes | --no-notes] [--force] [--dry-run]
   4. records the branch as parked, with the notes in ~/.claude/sess/state.json
   Resume later: claude -r <fork-id>   (in its project folder; sess prints it)
 
-slim <session>|me [--mode strip|offload|distill|smart] [--keep N] [--by <name>] [--wait|--no-wait]
+slim <session>|me [--mode strip|stripmail|offload|distill|smart] [--keep N] [--by <name>] [--wait|--no-wait]
   Asks the running sess web app to slim a session the way its Slim button does: when the session is idle (a busy
   one is queued until its turn ends; `me` always runs after the current turn), stop it and verify it's gone, fork
   it smaller, resume the fork in the same account, and move its agent-chat name, workers and keep-warm. The new copy
@@ -328,7 +328,7 @@ def finish_park(sid, path, rec, facts, name, agent, notes, force=False):
 
 # ---------- slim through sess ----------
 
-SLIM_USAGE = ("usage: sess slim <agent-name|session-id|title|me> [--mode strip|offload|distill|smart] [--keep N] "
+SLIM_USAGE = ("usage: sess slim <agent-name|session-id|title|me> [--mode strip|stripmail|offload|distill|smart] [--keep N] "
               "[--by <your name>] [--wait|--no-wait]\n       sess slim --status <id> | --cancel <id>")
 NOT_RUNNING = 3      # exit code: sess isn't running here, so slim by hand (session-stripper + respawn)
 

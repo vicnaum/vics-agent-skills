@@ -127,15 +127,17 @@ def strip_thinking(session_path, dry_run=False, no_backup=False, from_pos=None, 
                 # ("text content blocks must be non-empty").
                 if uid is not None:
                     uuids_to_drop.add(uid)
-            elif preview_objects is None:
+            else:
                 obj["message"]["content"] = new_content
 
     messages_removed = 0
     parents_rewired = 0
     messages_anchored = 0
-    if uuids_to_drop and preview_objects is None:
+    if uuids_to_drop:
         objects, messages_removed, parents_rewired, messages_anchored = \
             remove_objects_and_rewire(objects, uuids_to_drop)
+        if preview_objects is not None:
+            preview_objects[:] = objects
 
     if not dry_run:
         save_session(session_path, objects, create_backup=not no_backup)

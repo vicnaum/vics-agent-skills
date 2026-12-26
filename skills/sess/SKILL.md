@@ -80,9 +80,11 @@ Write the PARK NOTES exactly in the requested shape, as your reply. No tools, no
 
 ## slim: smaller copy of a running session, done by sess
 ```
-sess slim <agent-name|session-id|title|me> [--mode strip|offload|distill|smart] [--keep N] [--by <your name>] [--wait|--no-wait]
+sess slim <agent-name|session-id|title|me> [--mode strip|stripmail|offload|distill|smart] [--keep N] [--by <your name>] [--wait|--no-wait]
 sess slim --status <id>      sess slim --cancel <id>
 ```
+Use `stripmail` to also shorten older agent mail. The last six hours of mail and the last three messages per sender stay, and automatic pings become short markers. Read an original with `stripper.py show-mail <fork.jsonl> <id>`.
+
 The agent-facing Slim button. Use it, not a hand-made strip and `claude --bg --resume`, whenever sess is running.
 - **When:** at once if the session is idle; a busy one is queued and slimmed as soon as its turn ends and any dialog is answered. Queued messages to it go first. Background work still running keeps it waiting (a stop would kill it). `me` (your own session, from `CLAUDE_CODE_SESSION_ID`) always runs after the current turn: end your turn right after the command.
 - **What:** the same procedure as Slim: stop the old process and verify it is gone, fork it smaller (default `strip`, keep 10 prompts), resume the fork as a background job in the same account (A/B), and move the agent-chat name, workers, keep-warm and holds to it. Never two live copies.
