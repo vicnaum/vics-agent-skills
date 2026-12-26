@@ -24,6 +24,8 @@ CHAT = Path(__file__).resolve().with_name("agent-chat")
 SESS_SCRIPTS = CHAT.parents[2] / "sess" / "scripts"
 MAX_IDLE = 48 * 3600
 WAIT_LIMIT = 10 * 60
+CLEAR_PER_PASS = 40
+FINISHED_AFTER = 3 * 86400   # a worker without activity this long leaves the chat's list
 DEFAULT_HIBERNATE_AFTER_MIN = 70
 TAIL_BYTES = 2_000_000
 AGENT = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -974,6 +976,39 @@ class Watchdog:
                 continue
             self.log(f"hibernated cold background session {label} [{sid[:8]}] after {minutes}m")
 
+    def clear_finished_workers(self, spawns):
+        """Take workers off the chat's list after days without activity: nobody can wake them by accident any
+        more. agent-chat puts one back (without its old mail) when it is written to by name or wakes up."""
+        if self.reaper_paused and not self.dry:
+            return
+        left = CLEAR_PER_PASS       # each one may cost a question to Codex; the next pass goes on
+        for path in sorted((self.base / "registry").glob("*.json")):
+            if not left:
+                return
+            reg = registration(self.base, path.stem)
+            if not reg:
+                continue
+            sid = reg["session_id"]
+            spawn = object_at(spawns[sid]) if sid in spawns else {}
+            if spawn.get("role") != "worker" and sid not in self.worker_ids:
+                continue
+            seen = [path.stat().st_mtime]
+            status = self.base / "status" / path.stem
+            if status.exists():
+                seen.append(status.stat().st_mtime)
+            if self.now - max(seen) < FINISHED_AFTER:
+                continue
+            left -= 1
+            if self.sessions.holders.get(sid) or self.sessions.get(reg).status in {"busy", "waiting"}:
+                continue
+            days = int((self.now - max(seen)) // 86400)
+            if self.dry:
+                self.log(f"would take finished worker {path.stem} off the list after {days} days")
+                continue
+            (self.base / "retired").mkdir(exist_ok=True)
+            os.replace(path, self.base / "retired" / path.name)
+            self.log(f"took finished worker {path.stem} off the list after {days} days")
+
     def run(self):
         try:
             folder = self.base / "spawns"
@@ -992,6 +1027,7 @@ class Watchdog:
                 except Exception as error:
                     self.log(f"could not process {path.stem}: {type(error).__name__}: {error}")
             self.hibernate_background_sessions()
+            self.clear_finished_workers(paths)
             self.save()
             if self.dry:
                 self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records; "

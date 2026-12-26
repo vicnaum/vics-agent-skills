@@ -51,6 +51,7 @@ class WorkerWatchTest(unittest.TestCase):
     def put(self, path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value))
+        os.utime(path, (self.now, self.now))   # the tests' clock, not today's
 
     def parent_cache(self, request_at):
         path = self.claude / 'projects/-project/parent.jsonl'
@@ -130,6 +131,28 @@ class WorkerWatchTest(unittest.TestCase):
         self.mail(-200, to='*', room='project')
         self.assertEqual(self.run_watch(), ['parent'])
         self.assertIn('unread report', self.notices()[0])
+
+    def test_only_long_finished_workers_leave_the_list(self):
+        self.spawn['role'] = 'worker'
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        kid, lead = self.base / 'registry/kid.json', self.base / 'registry/lead.json'
+        def aged(days):
+            for path in (kid, lead):
+                os.utime(path, (self.now - days * 86400,) * 2)
+        aged(4)
+        self.run_watch()
+        self.assertTrue(kid.exists(), 'still running')
+        self.records.pop()
+        aged(2)
+        self.run_watch()
+        self.assertTrue(kid.exists(), 'active two days ago')
+        aged(4)
+        self.run_watch(dry=True)
+        self.assertTrue(kid.exists(), 'dry run')
+        self.run_watch()
+        self.assertFalse(kid.exists())
+        self.assertTrue((self.base / 'retired/kid.json').exists())
+        self.assertTrue(lead.exists(), 'a lead is never removed')
 
     def test_silent_idle_is_reported_once_per_busy_spell(self):
         self.assertEqual(self.run_watch(), ['parent'])

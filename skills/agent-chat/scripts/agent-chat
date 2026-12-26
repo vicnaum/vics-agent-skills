@@ -23,7 +23,8 @@
 #
 # Usage:
 #   agent-chat register <name>              join (or silently rebind) as <name>
-#   agent-chat send "<msg>" [--room <room>] [--to <name|'team-*'>] [--nudge|--quiet]
+#   agent-chat send "<msg>" [--room <room>] [--to <name|'team-*'>] [--nudge|--quiet] [--many]
+#                                           waking more than 5 agents at once is refused unless --many;
 #                                           default room: your project room;
 #                                           --to = DM, routed to a room you BOTH share (project room
 #                                           first, #general only cross-project) — nudges the
@@ -106,6 +107,7 @@
 BASE="${AGENT_CHAT_HOME:-$HOME/.claude/agent-chat}"
 ROOMS="$BASE/rooms"
 REG="$BASE/registry"
+RETIRED="$BASE/retired"   # finished workers, taken off the list by workerwatch
 CUR="$BASE/cursors"
 JQ="/usr/bin/jq"
 
@@ -216,8 +218,22 @@ resolve_name() { # [session_id] -> registered name, rc=1 if not registered
   [ -e "${files[0]}" ] || return 1
   local name
   name=$($JQ -r --arg sid "$sid" 'select(.session_id == $sid) | .name' "${files[@]}" 2>/dev/null | head -n1)
-  [ -n "$name" ] || return 1
+  if [ -z "$name" ]; then   # a worker the watchdog took off the list, awake again
+    name=$(grep -lF -- "\"$sid\"" "$RETIRED"/*.json 2>/dev/null | head -n1)
+    [ -n "$name" ] || return 1
+    name=$(basename "$name" .json)
+    [ "$($JQ -r '.session_id' "$RETIRED/$name.json" 2>/dev/null)" = "$sid" ] && unretire "$name" || return 1
+  fi
   echo "$name"
+}
+
+# unretire <name>: put a finished worker back on the list. Its old unread mail stays unread for good:
+# acting on days-old orders is worse than missing them.
+unretire() {
+  local r
+  [ -e "$RETIRED/$1.json" ] && [ ! -e "$REG/$1.json" ] || return 1
+  mv "$RETIRED/$1.json" "$REG/$1.json" && touch "$REG/$1.json" || return 1
+  while IFS= read -r r; do [ -n "$r" ] && set_cursor_eof "$1" "$r"; done <<< "$(my_rooms "$1")"
 }
 
 require_name() {
@@ -397,14 +413,24 @@ recently_active() { # its hooks stamped a status, or it registered, within the l
   [ -n "$(find "$BASE/status/$1" "$REG/$1.json" -mmin -1440 2>/dev/null | head -n1)" ]
 }
 
+WAKE_MAX=5
+many_guard() { # <names, one per line>: refuse before anything is sent when too many agents would wake
+  local n; n=$(printf '%s\n' "$1" | grep -c .)
+  [ "$n" -le "$WAKE_MAX" ] || die "NOT sent: this would wake $n agents, and each of them starts working:
+$(printf '%s\n' "$1" | grep . | head -n 30 | paste -sd' ' - | fold -s -w 110)$([ "$n" -gt 30 ] && echo " ...")
+Name only those who must act (--to NAME, or a narrower --to 'team-*'), leave out --nudge so they read it in
+their own time, or repeat with --many if really all of them have to act now."
+}
+
 cmd_send() {
-  local room="" to="*" nudge=0 quiet=0 msg=""
+  local room="" to="*" nudge=0 quiet=0 many=0 msg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --room) room="$2"; shift 2;;
       --to) to="$2"; shift 2;;
       --nudge) nudge=1; shift;;
       --quiet) quiet=1; shift;;
+      --many) many=1; shift;;
       *) [ -n "$msg" ] && die "one message per send (quote it)"; msg="$1"; shift;;
     esac
   done
@@ -413,15 +439,18 @@ cmd_send() {
   from=$(require_name) || exit 1
   # --to 'team-*': one message to each agent whose name matches, and to nobody else
   if [ "$to" != "*" ] && [[ "$to" == *"*"* ]]; then
-    local each found=0 opts=()
+    local each found=0 opts=() hit=""
     [ -n "$room" ] && opts+=(--room "$room")
     [ "$quiet" = 1 ] && opts+=(--quiet)
     for each in "$REG"/*.json; do
       each=$(basename "$each" .json)
       [[ "$each" == $to ]] && [ "$each" != "$from" ] || continue
-      found=1
-      cmd_send --to "$each" ${opts[@]+"${opts[@]}"} "$msg"
+      found=1; hit="$hit$each"$'\n'
     done
+    [ "$many" = 1 ] || [ "$quiet" = 1 ] || many_guard "$hit"
+    while IFS= read -r each; do
+      [ -n "$each" ] && cmd_send --to "$each" ${opts[@]+"${opts[@]}"} "$msg" < /dev/null
+    done <<< "$hit"
     [ "$found" = 1 ] || die "no registered agent matches '$to'"
     return 0
   fi
@@ -448,7 +477,14 @@ cmd_send() {
     fi
   fi
   valid_room "$room" || die "invalid room name '$room'"
-  if [ "$to" != "*" ] && [ ! -e "$REG/$to.json" ]; then
+  if [ "$to" = "*" ] && [ "$nudge" = 1 ] && [ "$many" = 0 ]; then
+    local each hit=""
+    while IFS= read -r each; do
+      [ -n "$each" ] && [ "$each" != "$from" ] && recently_active "$each" && hit="$hit$each"$'\n'
+    done <<< "$($JQ -r --arg r "$room" 'select((.rooms // []) | index($r)) | .name' "$REG"/*.json 2>/dev/null)"
+    many_guard "$hit"
+  fi
+  if [ "$to" != "*" ] && [ ! -e "$REG/$to.json" ] && ! unretire "$to"; then
     echo "warning: no agent named '$to' is registered (sending anyway)" >&2
   fi
   # sending to a room auto-joins it (so replies come back to you)

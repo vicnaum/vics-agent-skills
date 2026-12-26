@@ -16,6 +16,7 @@ agent-chat send "msg"            # broadcast to your project room (passive deliv
 agent-chat send "msg" --room <room>        # post to another room (auto-joins it)
 agent-chat send "msg" --to <name>          # DM — lands in a room you both share, NUDGES them
 agent-chat send "msg" --to <name> --quiet  # DM without the wake-up (pure FYI)
+agent-chat send "msg" --to 'team-*' --many # needed to wake more than 5 agents at once; otherwise nothing is sent
 agent-chat send "msg" --to 'eng-*'         # DM to every agent whose name matches (quote the pattern)
 agent-chat send "msg" --nudge              # room post that wakes ALL members active in the last day, not just your team
 agent-chat read                  # print + consume unread from all joined rooms
@@ -200,6 +201,11 @@ That turn only reads the cache (~$0.15 at 760k on Opus 5.5) and resets the timer
 `agent-chat keepalive --dry-run` shows the decision for every live session (`--any-age` ignores the time window). Log: `~/.claude/agent-chat/keepalive.log`. Pause: `touch ~/.claude/agent-chat/keepalive.off`. Measured ping: reply "ok", 4 output tokens, no tools, ~600 tokens written. Sessions need `"crossSessionInbound": "accept"` (or a prompting permission mode) to receive it.
 
 ## Worker watchdog
+
+**Finished workers leave the list.** A worker without activity for three days is moved from `registry/` to
+`retired/`, so group messages can't wake it. Its session stays. Writing to it by name, or waking it, puts it back
+without its old unread mail. Leads and other sessions are never removed. When a worker is done for good, its
+parent can do this at once: `agent-chat unregister <name>`.
 
 The keepalive LaunchAgent also runs the worker watchdog every five minutes.
 Run `agent-chat keepalive install` to refresh an older LaunchAgent. The
