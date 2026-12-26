@@ -332,8 +332,14 @@ def cmd_show_mail(args):
 
 def _json_strip_preview(args, objects, before):
     """Run the passes on disposable records in the same order as a fresh fork."""
-    from lib.chain import compute_active_chain_tokens
+    from lib.chain import calibration, compute_active_chain_tokens
     result = {}
+    # chars/4 is far off for some sessions (Russian text: 1.5 times too low). The newest measured request tells by
+    # how much, so a preview can be compared with the context Claude Code reports.
+    from lib.fork import read_state
+    measured = calibration(objects) or (read_state(Path(args.session)) or {}).get("calibration") or {}
+    factor = measured.get("factor", 1.0)
+    real = {"factor": factor, "before": compute_active_chain_tokens(objects, factor=factor)}
     if args.preview_min_chars is not None:
         from lib.persist_tools import inline_outputs
         result.update(dialogue_rows(objects))
@@ -345,7 +351,7 @@ def _json_strip_preview(args, objects, before):
     kept = for_args(args, objects)
     keep = kept["uuids"] if kept else ()
     if kept:
-        result["kept"] = {k: kept[k] for k in ("prompts", "tokens", "from_pos")}
+        result["kept"] = {k: kept[k] for k in ("messages", "tokens", "from_pos", "from_uuid")}
     undo = []
     if args.mail or args.preview_min_chars is not None:
         result["mail"] = _mail_pass(args, objects, undo=undo, before=before, keep=keep)
@@ -361,11 +367,14 @@ def _json_strip_preview(args, objects, before):
     result["tokens_saved"] = sum(s.get("est_tokens_saved", 0) for s in (tools, thinking, attachments))
     if undo:
         with_mail = compute_active_chain_tokens(objects)
+        real["after_mail"] = compute_active_chain_tokens(objects, factor=factor)
         for owner, key, old in reversed(undo):
             owner[key] = old
         plain = compute_active_chain_tokens(objects)
         result["mail"]["tokens_saved"] = plain - with_mail
         result["tokens_saved"] = before - (with_mail if args.mail else plain)
+    real["after"] = compute_active_chain_tokens(objects, factor=factor)
+    result["calibrated"] = real
     return result
 
 
@@ -583,7 +592,7 @@ def cmd_strip_all(args):
     saved = sum(s.get("est_tokens_saved", 0) for s in (tool_stats, thinking_stats, attachment_stats))
     result = {"tokens_saved": saved + mail["tokens_saved"], "mail": mail} if mail else {"tokens_saved": saved}
     if kept:
-        result["kept"] = {k: kept[k] for k in ("prompts", "tokens")}
+        result["kept"] = {k: kept[k] for k in ("messages", "tokens", "from_uuid")}
     return result
 
 
@@ -645,7 +654,7 @@ def cmd_chain(args):
 def dialogue_rows(objects):
     from lib.chain import walk_active_chain
     rows = []
-    keys = ("type", "origin", "turnOrigin", "promptSource", "isSidechain", "isMeta", "isCompactSummary")
+    keys = ("uuid", "type", "origin", "turnOrigin", "promptSource", "isSidechain", "isMeta", "isCompactSummary")
     for record in walk_active_chain(objects):
         row = {key: record[key] for key in keys if key in record}
         content = (record.get("message") or {}).get("content")
@@ -957,7 +966,6 @@ def add_tool_filter_args(parser):
 
 
 def main():
-    from lib.keep_range import prompts_arg
     parser = argparse.ArgumentParser(
         prog="stripper",
         description="Session Stripper — CLI tool for trimming Claude Code sessions that hit 'Prompt is too long'",
@@ -1024,9 +1032,9 @@ def main():
                                   "re-sent on every request; dropped by default)")
     p_strip_all.add_argument("--preview-min-chars", type=int,
                              help="Include dialogue and tool lengths in a fresh JSON dry run")
-    p_strip_all.add_argument("--keep-prompts", type=prompts_arg, metavar="N|auto",
-                             help="Leave everything from the user's Nth last prompt on untouched: words, tool calls, "
-                                  "results, reminders and mail (auto: up to 3 prompts, as many as fit 100k tokens)")
+    p_strip_all.add_argument("--keep-messages", type=int, default=0, metavar="N",
+                             help="Leave the last N messages untouched (the user's, the session's own, agent mail), "
+                                  "with the tool calls, results and reminders between them")
     p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
     p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
     p_strip_all.add_argument("--mail-keep-each", type=int, default=3)
@@ -1041,7 +1049,7 @@ def main():
     p_trim_rows = subparsers.add_parser("trim-rows", help="Number the dialogue lines (use --json)")
     p_trim_rows.add_argument("session")
     p_trim_rows.set_defaults(func=cmd_trim_rows)
-    p_trim_rows.add_argument("--keep-prompts", type=prompts_arg, metavar="N|auto")
+    p_trim_rows.add_argument("--keep-messages", type=int, default=0, metavar="N")
     p_trim_apply = subparsers.add_parser("trim-apply", help="Delete dialogue lines named by a ranges file")
     add_common_args(p_trim_apply)
     add_fork_args(p_trim_apply)

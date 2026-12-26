@@ -1,4 +1,7 @@
-"""The newest exchanges a slim leaves alone: every record from the user's Nth last prompt on.
+"""The newest messages a slim leaves alone, with everything between them.
+
+A message is what someone said: the user, the session itself (every text it wrote), or another agent by mail. Tool
+calls, results and reminders between the messages belong to the range but don't count, and neither do automatic pings.
 
 Hidden thinking is the exception, on models that bind it to everything said before (preserved_thinking.py): the API
 drops it from any history that was edited further up, so the stripper takes it out of the file as after every slim.
@@ -8,9 +11,10 @@ from .chain import (chain_token_parts, estimate_tokens, load_session, restored_r
                     walk_active_chain)
 from .distill import _prompt
 from .image_tokens import tier_for_model
+from .strip_mail import _stop, deliveries
 
-AUTO_PROMPTS = 3
-AUTO_TOKENS = 100_000
+PING_SENDERS = ("watchdog", "keepalive")
+PING_ANSWER = 80        # characters: what a session says to a ping ("ok")
 
 
 def queued_prompt(record):
@@ -27,64 +31,88 @@ def queued_prompt(record):
     return prompt if isinstance(prompt, str) and prompt.strip() else ""
 
 
+def _blocks(record):
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [b for b in content or [] if isinstance(b, dict)]
+
+
 def is_prompt(record):
     if queued_prompt(record):
         return True
     found = _prompt(record)
     if found is None:           # _prompt takes "[agent-chat ..." for mail; from the user himself it is a prompt
-        content = (record.get("message") or {}).get("content")
         return (record.get("type") == "user" and (record.get("origin") or {}).get("kind") == "human"
                 and record.get("turnOrigin") != "peer" and not record.get("isSidechain")
-                and not record.get("isCompactSummary") and not (isinstance(content, list) and any(
-                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content)))
+                and not record.get("isCompactSummary")
+                and not any(b.get("type") == "tool_result" for b in _blocks(record)))
     return bool(found[0] and not found[1] and found[0] != "[offloaded epoch]")
 
 
-def kept_range(objects, prompts):
-    """prompts: a number, or "auto" for the newest few that fit AUTO_TOKENS.
-    -> {"prompts", "tokens", "from_pos" (None: nothing is kept), "uuids"}"""
+def message_positions(chain):
+    out, stops, after_ping = [], set(), False
+    for i, record in enumerate(chain):
+        if record.get("type") == "assistant":
+            text = " ".join(b.get("text") or "" for b in _blocks(record) if b.get("type") == "text").strip()
+            if text and not (after_ping and len(text) <= PING_ANSWER):
+                out.append(i)
+            continue
+        if is_prompt(record):
+            out.append(i)
+            after_ping = False
+            continue
+        mails = [(owner, key, mail) for owner, key, mail in deliveries(record) if not mail.stub]
+        if not mails:
+            continue
+        after_ping = all(mail.sender in PING_SENDERS for _, _, mail in mails)
+        raw = tuple(mail.raw for _, _, mail in mails)
+        if after_ping or raw in stops:          # Claude logs a Stop delivery twice
+            continue
+        if _stop(record, mails[0][0][mails[0][1]]):
+            stops.add(raw)
+        out.append(i)
+    return out
+
+
+def _whole(chain, beside, start):
+    """Move `start` back until it cuts neither a tool call from its result nor one API message in two."""
+    call_at, needs = {}, {}
+    for i, record in [*enumerate(chain), *beside]:
+        for block in _blocks(record):
+            if block.get("type") == "tool_use":
+                call_at[block.get("id")] = i
+            elif block.get("type") == "tool_result":
+                needs[i] = min(needs.get(i, i), call_at.get(block.get("tool_use_id"), i))
+        mid = (record.get("message") or {}).get("id") if record.get("type") == "assistant" else None
+        if mid:
+            needs[i] = min(needs.get(i, i), call_at.setdefault(("message", mid), i))
+    for i in range(len(chain) - 1, -1, -1):
+        if i < start:
+            break
+        start = min(start, needs.get(i, i))
+    return start
+
+
+def kept_range(objects, messages):
+    """-> {"messages", "tokens" (chars/4), "from_pos" (None: nothing is kept), "from_uuid", "uuids"}"""
     chain = walk_active_chain(objects)
-    starts = [i for i, record in enumerate(chain) if is_prompt(record)]
+    spoken = message_positions(chain) if messages else []
+    if not spoken:
+        return {"messages": 0, "tokens": 0, "from_pos": None, "from_uuid": None, "uuids": set()}
     beside = restored_records(objects, chain)
-    tier = tier_for_model(session_model(chain))
-
-    def records(start):
-        return chain[start:] + [record for pos, record in beside if pos >= start]
-
-    def tokens(start):
-        run = records(start)
-        text, images = chain_token_parts(run, tier)
-        return estimate_tokens(text + sum(envelope_rendered_chars(record) for record in run)) + images
-    nothing = {"prompts": 0, "tokens": 0, "from_pos": None, "uuids": set()}
-    if prompts == "auto":
-        best = nothing
-        for count, start in enumerate(reversed(starts[-AUTO_PROMPTS:]), 1):
-            size = tokens(start)
-            if size > AUTO_TOKENS or not start:
-                break
-            best = {"prompts": count, "tokens": size, "from_pos": start}
-    elif not prompts or not starts:
-        best = nothing
-    else:
-        start = starts[-prompts] if len(starts) >= prompts else 0        # fewer prompts than that: all of it stays
-        best = {"prompts": min(prompts, len(starts)), "tokens": tokens(start), "from_pos": start}
-    if best["from_pos"] is not None:
-        best["uuids"] = {record["uuid"] for record in records(best["from_pos"]) if record.get("uuid")}
-    return best
+    # Fewer messages than that: all of it stays.
+    start = _whole(chain, beside, spoken[-messages]) if len(spoken) >= messages else 0
+    run = chain[start:] + [record for pos, record in beside if pos >= start]
+    text, images = chain_token_parts(run, tier_for_model(session_model(chain)))
+    return {"messages": min(messages, len(spoken)), "from_pos": start, "from_uuid": chain[start].get("uuid"),
+            "tokens": estimate_tokens(text + sum(envelope_rendered_chars(record) for record in run)) + images,
+            "uuids": {record["uuid"] for record in run if record.get("uuid")}}
 
 
 def for_args(args, objects=None):
     """The range a command was told to keep, read before its first pass moves any position."""
-    wanted = getattr(args, "keep_prompts", None)
-    if wanted in (None, 0):
+    wanted = getattr(args, "keep_messages", None)
+    if not wanted:
         return None
     return kept_range(objects if objects is not None else load_session(args.session), wanted)
-
-
-def prompts_arg(value):
-    if value == "auto":
-        return value
-    number = int(value)
-    if number < 0:
-        raise ValueError(value)
-    return number
