@@ -23,7 +23,7 @@
 #
 # Usage:
 #   agent-chat register <name>              join (or silently rebind) as <name>
-#   agent-chat send "<msg>" [--room <room>] [--to <name>] [--nudge|--quiet]
+#   agent-chat send "<msg>" [--room <room>] [--to <name|'team-*'>] [--nudge|--quiet]
 #                                           default room: your project room;
 #                                           --to = DM, routed to a room you BOTH share (project room
 #                                           first, #general only cross-project) — nudges the
@@ -393,6 +393,10 @@ cmd_unregister() {
   echo "Unregistered '$name'."
 }
 
+recently_active() { # its hooks stamped a status, or it registered, within the last day
+  [ -n "$(find "$BASE/status/$1" "$REG/$1.json" -mmin -1440 2>/dev/null | head -n1)" ]
+}
+
 cmd_send() {
   local room="" to="*" nudge=0 quiet=0 msg=""
   while [ $# -gt 0 ]; do
@@ -407,6 +411,20 @@ cmd_send() {
   [ -n "$msg" ] || die 'usage: agent-chat send "<message>" [--room <room>] [--to <name>] [--nudge|--quiet]'
   local from
   from=$(require_name) || exit 1
+  # --to 'team-*': one message to each agent whose name matches, and to nobody else
+  if [ "$to" != "*" ] && [[ "$to" == *"*"* ]]; then
+    local each found=0 opts=()
+    [ -n "$room" ] && opts+=(--room "$room")
+    [ "$quiet" = 1 ] && opts+=(--quiet)
+    for each in "$REG"/*.json; do
+      each=$(basename "$each" .json)
+      [[ "$each" == $to ]] && [ "$each" != "$from" ] || continue
+      found=1
+      cmd_send --to "$each" ${opts[@]+"${opts[@]}"} "$msg"
+    done
+    [ "$found" = 1 ] || die "no registered agent matches '$to'"
+    return 0
+  fi
   if [ -z "$room" ]; then
     if [ "$to" != "*" ]; then
       # DM routing: prefer a room BOTH agents are in, so working conversations
@@ -447,7 +465,7 @@ cmd_send() {
   # (--quiet opts out for pure FYIs). Room posts stay passive unless --nudge.
   if [ "$to" != "*" ] && [ "$quiet" = 0 ]; then nudge=1; fi
   # everyone registered, in one pass: name<US>delivery<US>is-a-member-of-this-room
-  local name dl member st state src rc
+  local name dl member st state src rc asleep=0
   while IFS="$US" read -r name dl member <&3; do
     [ -n "$name" ] || continue
     [ "$name" = "$from" ] && continue
@@ -456,6 +474,11 @@ cmd_send() {
       # not in this room: a broadcast isn't for it; an explicit --room DM to a
       # non-member can still wake it (it'll read the room when it joins)
       { [ "$to" = "*" ] || [ "$nudge" = 0 ]; } && continue
+    fi
+    # A room post never wakes agents that were done days ago: they would act on all the mail stored since then.
+    if [ "$to" = "*" ] && [ "$nudge" = 1 ] && ! recently_active "$name"; then
+      asleep=$((asleep + 1))
+      continue
     fi
     # An attached Codex TUI can use hooks and the usual guarded terminal wake.
     # Without a current pane, use the daemon recorded at registration.
@@ -533,6 +556,7 @@ cmd_send() {
   done 3<<< "$($JQ -r --arg r "$room" \
     '[.name, (.delivery // ""), (((.rooms // []) | index($r)) != null)] | map(tostring) | join("\u001f")' \
     "$REG"/*.json 2>/dev/null)"
+  [ "$asleep" = 0 ] || echo "  → $asleep member(s) inactive for over a day were NOT woken. To reach some agents: --to 'team-*'"
 }
 
 cmd_read() {

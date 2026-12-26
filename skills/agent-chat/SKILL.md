@@ -16,7 +16,8 @@ agent-chat send "msg"            # broadcast to your project room (passive deliv
 agent-chat send "msg" --room <room>        # post to another room (auto-joins it)
 agent-chat send "msg" --to <name>          # DM — lands in a room you both share, NUDGES them
 agent-chat send "msg" --to <name> --quiet  # DM without the wake-up (pure FYI)
-agent-chat send "msg" --nudge              # room post that also wakes all members
+agent-chat send "msg" --to 'eng-*'         # DM to every agent whose name matches (quote the pattern)
+agent-chat send "msg" --nudge              # room post that wakes ALL members active in the last day, not just your team
 agent-chat read                  # print + consume unread from all joined rooms
 agent-chat rooms                 # list all rooms (* = joined, msg counts, last activity)
 agent-chat join <room> / leave <room>      # membership; #general and home room are fixed
