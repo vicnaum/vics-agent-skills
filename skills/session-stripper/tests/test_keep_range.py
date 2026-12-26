@@ -93,6 +93,29 @@ class KeepRange(unittest.TestCase):
         objects = load_session(path)
         self.assertEqual([kept_range(objects, n)["from_pos"] for n in range(1, 6)], [10, 9, 4, 3, 0])
 
+    def test_a_ping_takes_one_answer_only_and_a_second_slim_agrees(self):
+        peer = {"origin": {"kind": "peer"}}
+        ping = ("user", "Another Claude session sent a message:\n📨 agent-chat (lead):\n[#room] [2026-01-01 10:00] watchdog → you: still there?", peer)
+        path = session([("user", "Go on.", HUMAN), ping, ("assistant", text("ok"), {}), ("assistant", text("Now the long part. " * 9), {}),
+                        ("assistant", text("Finished."), {})])
+        for _ in range(2):
+            self.assertEqual([kept_range(load_session(path), n)["from_pos"] for n in (1, 2, 3)], [4, 3, 0])
+            path = Path(run("strip-all", path, "--new-fork", "--mail", "--keep-messages", 1)["path"])
+        self.assertIn("[automatic ping]", json.dumps(bodies(path)))
+
+    def test_no_message_at_all_keeps_all(self):
+        peer = {"origin": {"kind": "peer"}}
+        ping = ("user", "Another Claude session sent a message:\n📨 agent-chat (lead):\n[#room] [2026-01-01 10:00] watchdog → you: still there?", peer)
+        path = session([ping] + turn(1)[1:3] + [("assistant", text("ok"), {})])
+        before = bodies(path)
+        self.assertEqual(bodies(run("strip-all", path, "--new-fork", "--mail", "--keep-messages", 200)["path"]), before)
+
+    def test_two_messages_in_one_record_count_twice(self):
+        both = MAIL + "\n[#room] [2026-01-01 10:05] writer → you: done"
+        hook = ("attachment", {"type": "hook_additional_context", "content": [both], "hookEvent": "PostToolUse"}, {})
+        path = session(turn(1)[:3] + [hook, ("assistant", text("One.") + text("Two."), {})])
+        self.assertEqual([kept_range(load_session(path), n)["from_pos"] for n in (1, 2, 3, 4, 5)], [4, 4, 3, 3, 0])
+
     def test_the_edge_never_cuts_a_call_from_its_result(self):
         queued = ("attachment", {"type": "queued_command", "prompt": "And this?", "origin": {"kind": "human"}}, {})
         records = turn(1)

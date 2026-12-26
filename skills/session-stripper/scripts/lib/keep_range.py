@@ -50,28 +50,36 @@ def is_prompt(record):
     return bool(found[0] and not found[1] and found[0] != "[offloaded epoch]")
 
 
-def message_positions(chain):
-    out, stops, after_ping = [], set(), False
-    for i, record in enumerate(chain):
-        if record.get("type") == "assistant":
-            text = " ".join(b.get("text") or "" for b in _blocks(record) if b.get("type") == "text").strip()
-            if text and not (after_ping and len(text) <= PING_ANSWER):
+def message_positions(chain, beside=()):
+    """The chain position of every message, oldest first; a record that holds two messages is there twice."""
+    out, stops, pinged = [], set(), False
+    siblings = {}
+    for pos, record in beside:
+        siblings.setdefault(pos, []).append(record)
+    for i, on_chain in enumerate(chain):
+        for record in (on_chain, *siblings.get(i, ())):
+            if record.get("type") == "assistant":
+                for block in _blocks(record):
+                    text = (block.get("text") or "").strip() if block.get("type") == "text" else ""
+                    if text and not (pinged and len(text) <= PING_ANSWER):
+                        out.append(i)
+                    pinged = pinged and not text            # one short answer belongs to the ping
+                continue
+            if is_prompt(record):
                 out.append(i)
-            continue
-        if is_prompt(record):
-            out.append(i)
-            after_ping = False
-            continue
-        mails = [(owner, key, mail) for owner, key, mail in deliveries(record) if not mail.stub]
-        if not mails:
-            continue
-        after_ping = all(mail.sender in PING_SENDERS for _, _, mail in mails)
-        raw = tuple(mail.raw for _, _, mail in mails)
-        if after_ping or raw in stops:          # Claude logs a Stop delivery twice
-            continue
-        if _stop(record, mails[0][0][mails[0][1]]):
-            stops.add(raw)
-        out.append(i)
+                pinged = False
+                continue
+            found = list(deliveries(record))
+            if not found:
+                continue
+            pinged = all(mail.sender in PING_SENDERS for _, _, mail in found)      # a shortened ping says "keepalive"
+            mails = [mail for _, _, mail in found if not mail.stub and mail.sender not in PING_SENDERS]
+            raw = tuple(mail.raw for mail in mails)
+            if not mails or raw in stops:                   # Claude logs a Stop delivery twice
+                continue
+            if _stop(record, found[0][0][found[0][1]]):
+                stops.add(raw)
+            out.extend([i] * len(mails))
     return out
 
 
@@ -95,19 +103,20 @@ def _whole(chain, beside, start):
 
 
 def kept_range(objects, messages):
-    """-> {"messages", "tokens" (chars/4), "from_pos" (None: nothing is kept), "from_uuid", "uuids"}"""
-    chain = walk_active_chain(objects)
-    spoken = message_positions(chain) if messages else []
-    if not spoken:
-        return {"messages": 0, "tokens": 0, "from_pos": None, "from_uuid": None, "uuids": set()}
+    """-> {"messages", "tokens" (text at chars/4, images priced), "images" (tokens of those), "from_pos" (None: nothing
+    is kept), "from_uuid", "uuids"}"""
+    chain = walk_active_chain(objects) if messages else []
+    if not chain:
+        return {"messages": 0, "tokens": 0, "images": 0, "from_pos": None, "from_uuid": None, "uuids": set()}
     beside = restored_records(objects, chain)
+    spoken = message_positions(chain, beside)
     # Fewer messages than that: all of it stays.
     start = _whole(chain, beside, spoken[-messages]) if len(spoken) >= messages else 0
     run = chain[start:] + [record for pos, record in beside if pos >= start]
     text, images = chain_token_parts(run, tier_for_model(session_model(chain)))
     return {"messages": min(messages, len(spoken)), "from_pos": start, "from_uuid": chain[start].get("uuid"),
             "tokens": estimate_tokens(text + sum(envelope_rendered_chars(record) for record in run)) + images,
-            "uuids": {record["uuid"] for record in run if record.get("uuid")}}
+            "images": images, "uuids": {record["uuid"] for record in run if record.get("uuid")}}
 
 
 def for_args(args, objects=None):

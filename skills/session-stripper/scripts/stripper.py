@@ -351,7 +351,7 @@ def _json_strip_preview(args, objects, before):
     kept = for_args(args, objects)
     keep = kept["uuids"] if kept else ()
     if kept:
-        result["kept"] = {k: kept[k] for k in ("messages", "tokens", "from_pos", "from_uuid")}
+        result["kept"] = {k: kept[k] for k in ("messages", "tokens", "images", "from_pos", "from_uuid")}
     undo = []
     if args.mail or args.preview_min_chars is not None:
         result["mail"] = _mail_pass(args, objects, undo=undo, before=before, keep=keep)
