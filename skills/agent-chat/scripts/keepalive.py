@@ -448,6 +448,8 @@ def scan_transcript(path, proc_start, tail_bytes=None):
     exact = False                                # the last response's send time came from its api-request
     cmd_ts = None                                # newest local slash command (/model, /effort, ...)
     started = {}                                 # task id -> when its current launch / revival happened
+    launched_by = {}                             # task id -> tool_use id of that launch / revival
+    finished_calls = set()                       # (task id, tool_use id) named by a completion
     event_ts = {}                                # notification event -> when it was first queued or shown
     ctx, model, stripped = 0, "", False
     state, desc, calls = {}, {}, {}              # task id -> "running"/"done"; descriptions; tool_use descs
@@ -496,8 +498,13 @@ def scan_transcript(path, proc_start, tail_bytes=None):
                             continue
                         seen_events.add(key)
                         when = event_ts.setdefault(key, ts or 0)
+                        # A command that fails at once is queued as finished before its launch is logged:
+                        # then the call it names decides, not the time.
+                        call_id = re.search(r"<tool-use-id>([A-Za-z0-9_-]+)</tool-use-id>", block)
                         for tid in completions("<task-notification>" + block):
-                            if when >= started.get(tid, 0):
+                            if call_id:
+                                finished_calls.add((tid, call_id[1]))
+                            if when >= started.get(tid, 0) or (tid, launched_by.get(tid)) in finished_calls:
                                 state[tid] = "done"
             if kind not in ("user", "assistant") or r.get("isSidechain"):
                 continue
@@ -526,10 +533,12 @@ def scan_transcript(path, proc_start, tail_bytes=None):
                                 and b.get("type") == "tool_result"), None)
                     launched, revived, stopped = launch_of(r.get("toolUseResult"))
                     if launched:
-                        state[launched], started[launched] = "running", ts
+                        state[launched] = "done" if (launched, tid) in finished_calls else "running"
+                        started[launched], launched_by[launched] = ts, tid
                         desc[launched] = calls.get(tid, "a background task")
                     if revived:
                         state[revived], started[revived] = "running", ts
+                        launched_by[revived] = tid
                         desc.setdefault(revived, f"agent {revived[:8]} (resumed)")
                     if stopped:
                         state[stopped] = "done"

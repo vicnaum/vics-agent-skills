@@ -267,6 +267,21 @@ class Scan(unittest.TestCase):
         self.assertEqual(set(f["pending_tasks"]), {"a2", "m3", "w4"})
         self.assertEqual(f["pending_tasks"]["w4"], 'Workflow "review"')
 
+    def test_command_that_fails_before_its_launch_is_logged_is_finished(self):
+        now = time.time()
+        end = ("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>t1</tool-use-id>\n"
+               "<status>failed</status>\n</task-notification>")
+        launch = result(now - 7100, "t1", "Command running in background with ID: b1", {"backgroundTaskId": "b1"})
+        queued = {"type": "queue-operation", "timestamp": iso(now - 7100.08), "operation": "enqueue", "content": end}
+        shown = {"type": "attachment", "timestamp": iso(now - 7100.08),
+                 "attachment": {"type": "queued_command", "prompt": end}}
+        tail = [api_req(now - 3010, "r1"), asst(now - 3000, ref="r1")]
+        first = call(now - 7150, "t1", "Bash", "upload")
+        self.assertEqual(self.scan([first, queued, launch, shown, *tail])["pending_tasks"], {})
+        self.assertEqual(self.scan([first, queued, shown, launch, *tail])["pending_tasks"], {})
+        other = {**shown, "attachment": {"type": "queued_command", "prompt": end.replace(">t1<", ">t0<")}}
+        self.assertEqual(set(self.scan([first, launch, other, *tail])["pending_tasks"]), {"b1"})   # another call's end
+
     def test_quoted_launches_and_notifications_are_ignored(self):
         now = time.time()
         f = self.scan([
