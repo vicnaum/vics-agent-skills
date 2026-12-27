@@ -20,7 +20,7 @@ class SkillHeaders(unittest.TestCase):
                         continue
                     value = value[1]
                     if value[0] == '"':
-                        self.assertRegex(value, r'^"(?:[^"\\\\]|\\\\.)*"$')
+                        self.assertRegex(value, r'^"(?:[^"\\]|\\.)*"$')
                     elif value[0] == "'":
                         self.assertRegex(value, r"^'(?:[^']|'')*'$")
                     else:
