@@ -5,10 +5,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from lib.chain import walk_active_chain
-from lib.messages_only import messages_only
+from lib.drop_groups import GROUPS, add_files, drop_groups, files_text, files_used
 
 
-class MessagesOnly(unittest.TestCase):
+class DropGroups(unittest.TestCase):
     def setUp(self):
         self.rows, self.last = [], None
 
@@ -25,8 +25,8 @@ class MessagesOnly(unittest.TestCase):
     def agent(self, *blocks, **more):
         return self.add("assistant", message={"role": "assistant", "id": f"m{len(self.rows)}", "content": list(blocks)}, **more)
 
-    def left(self, keep=()):
-        rows, _ = messages_only(self.rows, keep)
+    def left(self, keep=(), groups=GROUPS):
+        rows, _ = drop_groups(self.rows, set(groups), keep)
         return [r["uuid"] for r in walk_active_chain(rows)]
 
     def test_only_words_of_the_user_and_the_agent_stay(self):
@@ -59,6 +59,38 @@ class MessagesOnly(unittest.TestCase):
         result = self.add("user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]})
         c = self.agent({"type": "text", "text": "ok"})
         self.assertEqual(self.left({call, result, c}), [call, result, c])
+
+    def test_each_group_alone(self):
+        human = {"origin": {"kind": "human"}, "promptSource": "typed"}
+        a = self.user("Hi", **human)
+        call = self.agent({"type": "tool_use", "id": "t1", "name": "Read", "input": {}})
+        result = self.add("user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": ""}]})
+        mail = self.user("Another Claude session sent a message:\nhello", origin={"kind": "peer"})
+        hook = self.add("attachment", attachment={"type": "hook_success", "hookEvent": "Stop", "content": "x"})
+        notice = self.add("system", subtype="informational", content="n")
+        end = self.agent({"type": "text", "text": "ok"})
+        everything = [a, call, result, mail, hook, notice, end]
+        for group, gone in dict(calls=[call, result], mail=[mail], hooks=[hook], notices=[notice]).items():
+            rows = [dict(r) for r in self.rows]
+            self.assertEqual(self.left(groups=[group]), [u for u in everything if u not in gone], group)
+            self.rows = rows
+
+    def test_the_file_list_survives_the_next_slim(self):
+        here = str(Path(__file__).resolve())
+        self.user("Hi", origin={"kind": "human"}, promptSource="typed")
+        self.agent({"type": "tool_use", "id": "1", "name": "Edit", "input": {"file_path": "/a/b/c.py"}})
+        self.agent({"type": "tool_use", "id": "2", "name": "Bash", "input": {"command": f"cat {here} /no/such.txt | head"}})
+        self.agent({"type": "tool_use", "id": "3", "name": "Read", "input": {"file_path": "/a/b/c.py"}})
+        kept = self.agent({"type": "text", "text": "ok"})
+        used = files_used(self.rows)
+        self.assertEqual(used, {here: "read", "/a/b/c.py": "changed"})
+        rows, _ = drop_groups(self.rows, set(GROUPS), {kept})
+        rows = add_files(rows, used, walk_active_chain(rows), kept)
+        chain = walk_active_chain(rows)
+        self.assertEqual([len(chain), chain[1]["message"]["content"], chain[2]["uuid"]], [3, files_text(used), kept])
+        self.assertEqual(files_used(rows), {"/a/b/c.py": "changed", here: "read"})
+        rows = add_files(rows, files_used(rows), chain)
+        self.assertEqual([r["uuid"] == kept for r in walk_active_chain(rows)], [False, True, False])
 
 
 if __name__ == "__main__":

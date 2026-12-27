@@ -153,8 +153,16 @@ def _keep(messages):
     return ("--keep-messages", str(messages)) if messages else ()
 
 
-def strip_all(path, *, dry_run=False, mail=False, agents=None, keep_messages=0):
+DROP_GROUPS = ("calls", "mail", "hooks", "notices")      # what strip_all(drop=...) can remove as whole records
+
+
+def strip_all(path, *, dry_run=False, mail=False, agents=None, keep_messages=0, drop=(), file_list=False):
     flags = (("--new-fork", "--dry-run") if dry_run else ("--new-fork",)) + _keep(keep_messages)
+    if drop:
+        flags += ("--drop", ",".join(drop))
+        mail = mail or "mail" in drop
+    if file_list:
+        flags += ("--file-list",)
     if mail:
         flags += ("--mail",)
     data = _strip_all(path, flags, agents if mail else None)

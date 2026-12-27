@@ -375,6 +375,14 @@ def _json_strip_preview(args, objects, before):
         result["tokens_saved"] = before - (with_mail if args.mail else plain)
     real["after"] = compute_active_chain_tokens(objects, factor=factor)
     result["calibrated"] = real
+    if args.preview_min_chars is not None:      # what each group of records would free on top of that
+        from lib.drop_groups import GROUPS, drop_groups
+        size, result["groups"] = real["after"], {}
+        for group in GROUPS:
+            objects, count = drop_groups(objects, {group}, keep)
+            left = compute_active_chain_tokens(objects, factor=factor)
+            result["groups"][group] = {"count": count.get(group, 0), "tokens": max(0, size - left)}
+            size = left
     return result
 
 
@@ -535,6 +543,14 @@ def cmd_strip_attachments(args):
                              calibration=getattr(args, "_calibration", None))
 
 
+def _groups(args):
+    from lib.drop_groups import GROUPS
+    groups = {g for g in (getattr(args, "drop", "") or "").split(",") if g}
+    if groups - set(GROUPS):
+        raise ValueError("--drop takes " + ", ".join(GROUPS))
+    return groups
+
+
 def cmd_strip_all(args):
     """Strip both tool content and thinking blocks."""
     _prepare_target(args, f"strip-all --from {args.from_pos} --to {args.to_pos}")
@@ -548,7 +564,13 @@ def cmd_strip_all(args):
     if kept and kept["from_pos"] is not None:
         args.to_pos = kept["from_pos"] - 1 if args.to_pos is None else min(args.to_pos, kept["from_pos"] - 1)
     mail = None
-    if getattr(args, "messages_only", False):      # no mail stays, only the table of who wrote
+    groups = _groups(args)
+    files = None
+    if getattr(args, "file_list", False) and not args.dry_run:
+        from lib.chain import load_session
+        from lib.drop_groups import files_of_session
+        files = files_of_session(args.session, load_session(args.session))
+    if "mail" in groups:      # no mail stays, only the table of who wrote
         args.mail, args.mail_keep_hours, args.mail_keep_each = True, 0, 0
     if args.mail:
         from lib.chain import load_session
@@ -588,9 +610,14 @@ def cmd_strip_all(args):
             keep=keep,
         )
 
-    if getattr(args, "messages_only", False):
-        from lib.messages_only import apply
-        print(f"Messages only: {apply(args.session, args.dry_run, keep)}")
+    if (groups or files) and not args.dry_run:
+        from lib.chain import load_session, save_session, walk_active_chain
+        from lib.drop_groups import add_files, drop_groups
+        objects, count = drop_groups(load_session(args.session), groups, keep)
+        if files:
+            objects = add_files(objects, files, walk_active_chain(objects), kept["from_uuid"] if kept else None)
+        save_session(args.session, objects, create_backup=False)
+        print(f"Records removed: {count}; files listed: {len(files or ())}")
 
     _reset_usage_after_strip(args.session, args.dry_run,
                              enabled=not getattr(args, "no_usage_reset", False),
@@ -1041,9 +1068,10 @@ def main():
     p_strip_all.add_argument("--keep-messages", type=int, default=0, metavar="N",
                              help="Leave the last N messages untouched (the user's, the session's own, agent mail), "
                                   "with the tool calls, results and reminders between them")
-    p_strip_all.add_argument("--messages-only", action="store_true",
-                             help="Leave only the user's messages and the agent's text: no tool calls, agent mail, hook "
-                                  "output, command echoes or notices (the untouched last messages stay whole)")
+    p_strip_all.add_argument("--drop", default="", metavar="GROUPS",
+                             help="Also remove whole records: calls,mail,hooks,notices (see lib/drop_groups.py)")
+    p_strip_all.add_argument("--file-list", action="store_true",
+                             help="Add one list of the files the session read and changed")
     p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
     p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
     p_strip_all.add_argument("--mail-keep-each", type=int, default=3)
