@@ -47,7 +47,7 @@ class DiscoveryTest(unittest.TestCase):
     def test_listing_changes_and_duplicate_winner(self):
         import sess_branches as branches
 
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         first, second = home / "projects/a", home / "projects/b"
         first.mkdir(parents=True)
         second.mkdir()
