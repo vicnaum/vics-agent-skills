@@ -272,16 +272,17 @@ end_position() {
   local size lines
   size=$(wc -c < "$1" | tr -d ' ')
   lines=$(head -c "$size" "$1" | wc -l | tr -d ' ')
-  [ -z "$(head -c "$size" "$1" | tail -c 1)" ] || size=$(head -n "$lines" "$1" | wc -c | tr -d ' ')
+  [ "$size" = 0 ] || [ -z "$(tail -c "+$size" "$1" | head -c 1)" ] || size=$(head -n "$lines" "$1" | wc -c | tr -d ' ')
   echo "$lines $size"
 }
 
 # unread_rows <file> <cursor> <"lines bytes">: the rows after the cursor -> UNREAD, UNREAD_LINES, UNREAD_BYTES (the new
-# position); rc 1 when there is nothing. The position counts only while it belongs to this cursor: other programs move the
+# position) and, after a slow search, UNREAD_FROM (the old one in bytes); rc 1 when there is nothing. The position counts only while it belongs to this cursor: other programs move the
 # cursor alone. Rows added while this runs stay for the next time.
 unread_rows() {
   local f="$1" cursor="$2" at_line="${3%% *}" at="${3##* }" size nl=$'\n' LC_ALL=C
   case "$at" in (*[!0-9]*|'') at=-1;; esac
+  UNREAD_FROM=""
   size=$(wc -c < "$f" | tr -d ' ')
   if [ "$at_line" = "$cursor" ] && [ "$at" -ge 0 ] && [ "$size" -ge "$at" ] && [ $((size - at)) -le 1000000 ]; then
     [ "$size" -gt "$at" ] || return 1
@@ -294,12 +295,19 @@ unread_rows() {
   fi
   read -r UNREAD_LINES UNREAD_BYTES <<< "$(end_position "$f")"
   [ "$UNREAD_LINES" -gt "$cursor" ] || return 1
-  UNREAD=$(head -c "$UNREAD_BYTES" "$f" | tail -n $((UNREAD_LINES - cursor)))
+  # Usually the last megabyte holds them all; it does when it has more rows than are wanted.
+  size=1000000
+  if [ "$UNREAD_BYTES" -gt "$size" ] && [ "$(tail -c "+$((UNREAD_BYTES - size + 1))" "$f" | head -c "$size" | wc -l)" -gt $((UNREAD_LINES - cursor)) ]; then
+    UNREAD=$(tail -c "+$((UNREAD_BYTES - size + 1))" "$f" | head -c "$size" | tail -n $((UNREAD_LINES - cursor)))
+  else
+    UNREAD=$(head -c "$UNREAD_BYTES" "$f" | tail -n $((UNREAD_LINES - cursor)))
+  fi
+  UNREAD_FROM=$((UNREAD_BYTES - ${#UNREAD} - 1))
 }
 
 # deliver <name>: print unread addressed to <name> across all joined rooms; advance cursors
 deliver() {
-  local name="$1" room f cursor curfile chunk out="" UNREAD UNREAD_LINES UNREAD_BYTES
+  local name="$1" room f cursor curfile chunk out="" UNREAD UNREAD_LINES UNREAD_BYTES UNREAD_FROM
   if [ -z "${DELIVER_PENDING:-}" ] && [ "$(reg_get "$name" delivery)" = codexd ]; then
     python3 "$CODEXD_PY" read-mail "$BASE" "$name" "${HOOK_MAIL_BATCH:-0}"
     return
@@ -315,7 +323,10 @@ deliver() {
     chunk=$(printf '%s\n' "$UNREAD" | $JQ -r --arg me "$name" --arg room "$room" "$FMT_ADDRESSED")
     # $DELIVER_PENDING defers the cursor moves to commit_delivery, for callers
     # that hand the text to something that can fail (oc_push)
-    if [ -n "${DELIVER_PENDING:-}" ]; then printf '%s\t%s\t%s\n' "$curfile" "$UNREAD_LINES" "$UNREAD_BYTES" >> "$DELIVER_PENDING"
+    if [ -n "${DELIVER_PENDING:-}" ]; then
+      printf '%s\t%s\t%s\n' "$curfile" "$UNREAD_LINES" "$UNREAD_BYTES" >> "$DELIVER_PENDING"
+      # mail may stay unread for long: note where the unmoved cursor stands, so that asking again is cheap
+      [ -z "$UNREAD_FROM" ] || echo "$cursor $UNREAD_FROM" > "$(pos_file "$name" "$room")"
     else set_cursor "$curfile" "$UNREAD_LINES" "$UNREAD_BYTES"; fi
     [ -n "$chunk" ] && out="${out}${chunk}"$'\n'
   done <<< "$(my_rooms "$name")"

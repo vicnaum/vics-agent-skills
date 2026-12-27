@@ -115,6 +115,23 @@ class UnreadRowsTests(unittest.TestCase):
         self.assertIn("one", self.bash(f'rm -f "{pend}"; {code}; commit_delivery "{pend}"'))
         self.assertEqual(self.read(), [])
 
+    def test_asking_about_waiting_mail_is_slow_only_once(self):
+        self.add(*(f"old {i} żółć" for i in range(30)))
+        self.read()
+        (self.base / "cursors" / f".pos-me@{ROOM}").unlink()
+        at = self.room.stat().st_size
+        self.add("waiting ż", "two")
+        self.assertIn("waiting ż", self.bash("DELIVER_PENDING=/dev/null deliver me"))
+        self.assertEqual(self.position(), ["30", str(at)])
+        self.assertEqual(self.read(), ["waiting ż", "two"])
+
+    def test_a_big_room_without_a_position(self):
+        self.add(*(f"{i} " + "ż" * 900 for i in range(1500)))        # over 2 MB
+        for back in (3, 1200):
+            (self.base / "cursors" / f"me@{ROOM}").write_text(str(1500 - back))
+            (self.base / "cursors" / f".pos-me@{ROOM}").unlink(missing_ok=True)
+            self.assertEqual([m.split()[0] for m in self.read()], [str(i) for i in range(1500 - back, 1500)])
+
     def test_messages_that_arrive_while_it_reads_are_neither_lost_nor_doubled(self):
         sent = [f"m{i}" for i in range(400)]
 
