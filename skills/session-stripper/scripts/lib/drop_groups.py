@@ -98,12 +98,13 @@ def group_of(record, seen):
     return None
 
 
-def drop_groups(objects, groups, keep=()):
-    """-> (records without those groups, how many went per group). Changes the records it is given."""
+def drop_groups(objects, groups, keep=(), protect=None):
+    """-> (records without those groups, how many went per group). Changes the records it is given.
+    keep: the untouched messages. Notices go there too: they are nobody's message."""
     remove, seen, count = set(), set(), Counter()
     for record in reversed(objects):
         group = group_of(record, seen)
-        if record.get("uuid") in keep:
+        if record.get("uuid") in keep and not (group == "notices" and group in groups):
             continue
         if group in groups:
             remove.add(record["uuid"])
@@ -112,7 +113,7 @@ def drop_groups(objects, groups, keep=()):
             words = [b for b in _blocks(record) if b.get("type") == "text"]
             if words and len(words) != len(_blocks(record)):
                 record["message"] = {**record["message"], "content": words}
-    return remove_objects_and_rewire(objects, remove)[0], dict(count)
+    return remove_objects_and_rewire(objects, remove, protect)[0], dict(count)
 
 
 # ---------- the list of files ----------
@@ -198,12 +199,12 @@ def files_text(used):
     return "\n".join(lines)
 
 
-def add_files(objects, used, chain, before=None):
+def add_files(objects, used, chain, keep=()):
     """Put the list right before the untouched messages, or at the end. An older list goes: this one includes it."""
     old = {r["uuid"] for r in objects if r.get("uuid") and _listed(r)}
     if not used or not chain:
         return objects
-    at = next((r for r in chain if r["uuid"] == before), None) if before else None
+    at = next((r for r in chain if r["uuid"] in keep), None)
     model = next((r for r in reversed(chain) if r.get("type") in ("user", "assistant")), chain[-1])
     note = {k: copy.deepcopy(model[k]) for k in ("sessionId", "cwd", "version", "userType", "entrypoint", "gitBranch",
                                                 "timestamp", "isSidechain") if k in model}

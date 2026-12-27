@@ -613,9 +613,11 @@ def cmd_strip_all(args):
     if (groups or files) and not args.dry_run:
         from lib.chain import load_session, save_session, walk_active_chain
         from lib.drop_groups import add_files, drop_groups
-        objects, count = drop_groups(load_session(args.session), groups, keep)
+        objects, count = drop_groups(load_session(args.session), groups, keep,
+                                     # nobody holds the end of a new copy, so nothing there has to stay
+                                     protect=set() if getattr(args, "new_fork", False) else None)
         if files:
-            objects = add_files(objects, files, walk_active_chain(objects), kept["from_uuid"] if kept else None)
+            objects = add_files(objects, files, walk_active_chain(objects), keep)
         save_session(args.session, objects, create_backup=False)
         print(f"Records removed: {count}; files listed: {len(files or ())}")
 

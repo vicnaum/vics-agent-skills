@@ -60,6 +60,15 @@ class DropGroups(unittest.TestCase):
         c = self.agent({"type": "text", "text": "ok"})
         self.assertEqual(self.left({call, result, c}), [call, result, c])
 
+    def test_notices_go_from_the_untouched_messages_and_the_end_too(self):
+        flag = self.user("Your response above was stopped by a safety classifier", refusalRetry=True)
+        a = self.user("Hi", origin={"kind": "human"}, promptSource="typed")
+        end = self.user("<local-command-stdout>Set model</local-command-stdout>")
+        rows, count = drop_groups(self.rows, set(GROUPS), {flag, a, end}, protect=set())
+        self.assertEqual(([r["uuid"] for r in walk_active_chain(rows)], count), ([a], {"notices": 2}))
+        rows = add_files(rows, {"/a/b": "read"}, walk_active_chain(rows), {flag, a, end})
+        self.assertEqual(walk_active_chain(rows)[1]["uuid"], a)
+
     def test_each_group_alone(self):
         human = {"origin": {"kind": "human"}, "promptSource": "typed"}
         a = self.user("Hi", **human)
@@ -85,7 +94,7 @@ class DropGroups(unittest.TestCase):
         used = files_used(self.rows)
         self.assertEqual(used, {here: "read", "/a/b/c.py": "changed"})
         rows, _ = drop_groups(self.rows, set(GROUPS), {kept})
-        rows = add_files(rows, used, walk_active_chain(rows), kept)
+        rows = add_files(rows, used, walk_active_chain(rows), {kept})
         chain = walk_active_chain(rows)
         self.assertEqual([len(chain), chain[1]["message"]["content"], chain[2]["uuid"]], [3, files_text(used), kept])
         self.assertEqual(files_used(rows), {"/a/b/c.py": "changed", here: "read"})
