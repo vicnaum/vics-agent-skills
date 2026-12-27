@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workerwatch as watch
+REAL_RPC = watch.codexd.RPC
 from test_terminal_ownership import FixtureCase, OTHER, TID
 
 
@@ -283,7 +284,7 @@ class WorkerWatchTest(unittest.TestCase):
 
     def test_hibernate_policy_requires_every_safety_gate(self):
         eligible = dict(status='idle', raw_status='idle', turn_ended=True, idle_seconds=7201,
-                        retire_seconds=7200, background_work=False, unread=False, held=False,
+                        retire_seconds=7200, background_work=False, held=False,
                         stuck_warm=False, pending_dialog=False, pending_outbox=False,
                         attached_viewer=False, target_ready=True)
         self.assertIsNone(watch.hibernate_blocker(**eligible))
@@ -293,7 +294,6 @@ class WorkerWatchTest(unittest.TestCase):
             'turn_ended': (False, 'turn not ended'),
             'idle_seconds': (7200, 'idle under threshold'),
             'background_work': (True, 'background work'),
-            'unread': (True, 'parent has unread message'),
             'held': (True, 'keepalive hold'),
             'stuck_warm': (True, 'sess stuck warm'),
             'pending_dialog': (True, 'pending dialog'),
@@ -451,10 +451,95 @@ class WorkerWatchTest(unittest.TestCase):
             self.run_watch()
         stop.assert_not_called()
 
-    def test_unread_worker_message_blocks_retirement(self):
+    def retire_claude(self, elapsed=0):
+        def stop(job, home):
+            self.records.pop()
+            return True, ''
+
+        with patch.object(watch, 'stop_claude_job', side_effect=stop) as stopped:
+            self.run_watch(elapsed)
+        stopped.assert_called_once_with('job-child', self.claude)
+
+    def card(self):
+        return json.loads((self.base / 'cards/child.json').read_text())
+
+    def test_unread_worker_report_does_not_keep_a_worker_and_stays_readable(self):
         self.make_retireable_claude()
-        self.mail(-100)
+        self.mail(-100, message='done: see notes')
+        self.retire_claude()
+        self.assertFalse((self.base / 'cursors/lead@general').exists())   # still unread for the parent
+        self.assertEqual([r['text'] for r in self.card()['reports']], ['done: see notes'])
+
+    def test_card_keeps_task_reports_last_message_and_edited_files_with_their_sources(self):
+        self.make_retireable_claude()
+        path = self.claude / 'projects/-project-sub/child.jsonl'
+        kickoff = 'You are a fresh agent. First, register. When done, report. Your task: Fix it.\nYour task: keep this line'
+        first = {'type': 'user', 'uuid': 'u1', 'timestamp': self.stamp(-9000), 'message': {'content': kickoff}}
+        edit = {'type': 'assistant', 'uuid': 'a1', 'timestamp': self.stamp(-8000), 'message': {'model': 'claude-test', 'content': [
+            {'type': 'tool_use', 'id': 't', 'name': 'Edit', 'input': {'file_path': '/project/a.py'}},
+            {'type': 'tool_use', 'id': 'r', 'name': 'Read', 'input': {'file_path': '/project/only-read.py'}}]}}
+        path.write_text(json.dumps(first) + '\n' + json.dumps(edit) + '\n' + path.read_text())
+        self.spawn['at'] = self.stamp(-9100)
+        self.put(self.base / 'spawns/child.json', self.spawn)
+        self.mail(-9500, message='from an older worker of this name')
+        self.mail(-4000, message='halfway')
+        self.mail(-3900, to='someone', message='not for the parent')
+        self.mail(-3800, message='x' * 100_001)
+        self.retire_claude()
+        card = self.card()
+        self.assertEqual((card['v'], card['name'], card['session_id'], card['account']), (1, 'kid', 'child', 'a'))
+        self.assertEqual(card['parent'], {'name': 'lead', 'session_id': 'parent'})
+        self.assertEqual(card['transcript'], str(path.resolve()))
+        self.assertEqual((card['task']['text'], card['task']['record']), ('Fix it.\nYour task: keep this line', 'u1'))
+        self.assertEqual(card['last_message']['text'], 'Done.')
+        self.assertEqual(card['files_edited'], ['/project/a.py'])
+        halfway, long = card['reports']
+        self.assertEqual((halfway['text'], halfway['room'], halfway['line']), ('halfway', 'general', 2))
+        self.assertNotIn('cut', halfway)
+        self.assertEqual((long['cut'], long['length'], len(long['text'])), (True, 100_001, 100_000))
+
+    def test_idle_worker_of_a_gone_or_done_parent_is_stopped_without_a_note(self):
+        for gone in (True, False):
+            with self.subTest(gone=gone):
+                self.make_retireable_claude()
+                self.spawn['role'] = 'worker'
+                self.put(self.base / 'spawns/child.json', self.spawn)
+                self.mail(-100, message='for a parent that left')
+                if gone:
+                    self.put(self.base / 'registry/lead.json', dict(self.parent, session_id='another'))
+                else:
+                    self.put(self.base / 'registry/lead.json', self.parent)
+                    self.put(self.claude / 'sess/state.json', {'branches': {'parent': {'state': 'done'}}})
+                self.retire_claude()
+                self.assertEqual(self.notices(), [])
+                self.assertEqual(self.card()['parent'], {'name': 'lead', 'session_id': 'parent'})
+                self.assertEqual(self.card()['reports'][-1]['text'], 'for a parent that left')
+                (self.base / 'workerwatch-sent.json').unlink()
+                self.records.append(dict(sessionId='child', cwd='/project/sub', status='idle', kind='bg', jobId='job-child'))
+
+    def test_auto_worker_without_a_parent_is_left_alone(self):
+        self.make_retireable_claude()
+        self.put(self.base / 'registry/lead.json', dict(self.parent, session_id='another'))
         self.assert_retirement_blocked()
+
+    def test_second_stop_keeps_reports_of_the_first(self):
+        self.make_retireable_claude()
+        self.mail(-100, message='first')
+        self.retire_claude()
+        self.run_watch(300)
+        (self.base / 'rooms/general.jsonl').write_text('')       # the room was cut meanwhile
+        self.records.append(dict(sessionId='child', cwd='/project/sub', status='idle', kind='bg', jobId='job-child'))
+        self.run_watch(600)
+        self.mail(700, message='second')
+        self.retire_claude(600 + 70 * 60 + 1)
+        self.assertEqual([r['text'] for r in self.card()['reports']], ['first', 'second'])
+
+    def test_failing_card_does_not_undo_the_stop(self):
+        self.make_retireable_claude()
+        (self.base / 'cards').write_text('in the way')
+        self.retire_claude()
+        self.assertIn('retired idle worker kid', self.notices()[0])
+        self.assertIn('no card for kid', (self.base / 'workerwatch.log').read_text())
 
     def test_keepalive_hold_blocks_retirement(self):
         self.make_retireable_claude()
@@ -484,11 +569,11 @@ class WorkerWatchTest(unittest.TestCase):
         stopped.assert_called_once_with('job-child', self.claude)
         self.assertIn('retired idle worker kid', self.notices()[0])
 
-    def test_stopped_parent_unread_worker_report_still_blocks_retirement(self):
+    def test_worker_with_unread_report_retires_while_parent_is_stopped(self):
         self.make_retireable_claude()
         self.records.pop(0)
         self.mail(-100)
-        self.assert_retirement_blocked()
+        self.retire_claude()
 
     def test_reaper_respects_transfer_and_current_holder_start(self):
         self.make_retireable_claude()
@@ -688,6 +773,56 @@ class WorkerWatchTest(unittest.TestCase):
             'watchdog: retired idle worker kid after 3h '
             '(resume from sess, or `codex resume child`)'])
 
+    def test_codex_refusal_keeps_the_worker_and_is_logged_once(self):
+        self.make_retireable_codex()
+
+        def rpc(method, args):
+            if method == 'thread/backgroundTerminals/list':
+                raise RuntimeError(f'{method}: requires experimentalApi capability')
+            if method == 'thread/read':
+                return {'thread': self.threads[args['threadId']]}
+            self.fail(f'unexpected RPC: {method}')
+
+        self.rpc.call.side_effect = rpc
+        self.run_watch()
+        self.run_watch(300)
+        log = (self.base / 'workerwatch.log').read_text()
+        self.assertEqual(log.count('requires experimentalApi capability'), 1)
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            self.run_watch(600, dry=True)
+        self.assertIn('keeps worker kid: background terminals unknown', printed.getvalue())
+
+    def test_pass_without_codex_says_so(self):
+        self.make_retireable_codex()
+        self.rpc.call.side_effect = TimeoutError('timed out')
+        self.run_watch()
+        self.assertIn('Codex workers not looked at in this pass, no answer for thread child: TimeoutError',
+                      (self.base / 'workerwatch.log').read_text())
+
+    def test_codex_connection_asks_for_the_experimental_api(self):
+        rpc = object.__new__(REAL_RPC)
+        sent = []
+        with patch.object(watch.codexd, 'sock_path', return_value='/none'), \
+             patch.object(watch.codexd.socket, 'socket'), patch.object(REAL_RPC, '_upgrade'), \
+             patch.object(REAL_RPC, '_send', side_effect=sent.append), \
+             patch.object(REAL_RPC, '_frame', return_value={'id': 1, 'result': {}}):
+            rpc.__init__()
+        self.assertEqual(sent[0]['params']['capabilities'], {'experimentalApi': True})
+
+    def test_codex_card_reads_current_rollouts(self):
+        path = self.base / 'rollout.jsonl'
+        item = lambda **p: json.dumps({'type': 'response_item', 'timestamp': self.stamp(0), 'payload': p}) + '\n'
+        say = lambda role, text, kind, rid: item(type='message', role=role, id=rid, content=[{'type': kind, 'text': text}])
+        path.write_text(
+            say('user', '<environment_context>x</environment_context>', 'input_text', 'm0')
+            + say('user', 'You are a fresh agent. Your task: Port it.', 'input_text', 'm1')
+            + item(type='custom_tool_call', name='exec', input='text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/a.py\n@@`))')
+            + item(type='function_call', name='shell', arguments=json.dumps({'command': ['apply_patch', '*** Add File: b.md\n+x']}))
+            + say('assistant', 'Ported.', 'output_text', 'm2'))
+        task, last, files = watch.workercard.read_transcript(path, 'codex')
+        self.assertEqual((task['text'], task['record'], last['text'], files), ('Port it.', 'm1', 'Ported.', ['src/a.py', 'b.md']))
+
     def test_codex_worker_is_not_claimed_retired_while_another_client_holds_it(self):
         self.make_retireable_codex()
 
@@ -852,3 +987,4 @@ cmd_spawn kid --bg --worker --cmd claude --no-trust --prompt "Build this."
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('agent-chat send --to peer', self.trace.read_text())
         self.assertIn('Never add --quiet', self.trace.read_text())
+        self.assertIn('what you tried that failed', self.trace.read_text())

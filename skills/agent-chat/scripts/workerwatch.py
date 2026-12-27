@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import codexd
 import keepalive
+import workercard
 
 
 CHAT = Path(__file__).resolve().with_name("agent-chat")
@@ -59,7 +60,7 @@ def hibernate_after_seconds():
 
 
 def hibernate_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_seconds,
-                      background_work, unread, held, stuck_warm, pending_dialog,
+                      background_work, held, stuck_warm, pending_dialog,
                       pending_outbox, attached_viewer, target_ready):
     if status != "idle":
         return f"status {status}"
@@ -70,9 +71,7 @@ def hibernate_blocker(*, status, raw_status, turn_ended, idle_seconds, retire_se
     if idle_seconds <= retire_seconds:
         return "idle under threshold"
     if background_work:
-        return "background work"
-    if unread:
-        return "parent has unread message"
+        return background_work if isinstance(background_work, str) else "background work"
     if held:
         return "keepalive hold"
     if stuck_warm:
@@ -337,7 +336,7 @@ class Sessions:
         for record in self.discover():
             self.holders[record["sessionId"]].append(record)
         self.rpc = None
-        self.daemon_failed = False
+        self.daemon_failed = ""       # why Codex can't be asked in this pass
 
     def discover(self):
         for root in self.roots:
@@ -357,13 +356,13 @@ class Sessions:
                 if self.rpc is None:
                     self.rpc = codexd.RPC()
                     self.rpc.s.settimeout(8)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError):
-                self.daemon_failed = True
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
+                self.daemon_failed = f"no connection: {type(error).__name__}: {error}"
                 return SessionState("unknown")
             try:
                 thread = self.rpc.call("thread/read", {"threadId": sid, "includeTurns": False})["thread"]
-            except OSError:
-                self.daemon_failed = True
+            except OSError as error:
+                self.daemon_failed = f"no answer for thread {sid[:8]}: {type(error).__name__}: {error}"
                 return SessionState("unknown")
             except (ValueError, RuntimeError, KeyError):
                 return SessionState("unknown")
@@ -415,13 +414,14 @@ class Sessions:
         return SessionState("unknown", cwd, path)
 
     def background_work(self, agent, live):
+        """True or False, or the reason why it can't be told: such a session stays, but the log says why."""
         if agent.get("cli") == "codex":
             try:
                 result = self.rpc.call("thread/backgroundTerminals/list", {"threadId": agent["session_id"],
                                                                             "limit": 1})
                 return bool(result.get("data"))
-            except (OSError, ValueError, RuntimeError, KeyError):
-                return True
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                return f"background terminals unknown: {error}"
         if not live.path:
             return True
         try:
@@ -709,7 +709,7 @@ class Watchdog:
                     self.log(f"delivery to {name} returned {rc}; alert stored in #{room}")
         self.save()
 
-    def hibernation_facts(self, reg, *, unread=False, restart_since=0):
+    def hibernation_facts(self, reg, *, restart_since=0):
         live = self.sessions.get(reg, refresh=True)
         turn_ended = False
         background = True
@@ -737,7 +737,7 @@ class Watchdog:
         blocker = hibernate_blocker(
             status=live.status, raw_status=live.raw_status or live.status, turn_ended=turn_ended,
             idle_seconds=idle_seconds, retire_seconds=self.retire_seconds, background_work=background,
-            unread=unread, held=held, stuck_warm=stuck_warm,
+            held=held, stuck_warm=stuck_warm,
             pending_dialog=live.status == "waiting" or bool(live.detail and "waiting" in live.detail.lower()),
             pending_outbox=outbox_pending(self.sess_dir / "outbox.json", reg["session_id"]),
             attached_viewer=(reg.get("cli") != "codex" and bool(live.job_id)
@@ -759,13 +759,24 @@ class Watchdog:
                 found.add(actor)
         return found
 
-    def retirement_facts(self, reg, parent, parent_live, born, tracked):
-        cursors, reports = read_mailbox(self.base, parent)
-        report = reports.get(reg["name"])
-        if report and int(report.stamp) < int(born):
-            report = None
-        unread = bool(report and (report.line > cursors[report.room] or self.unread(parent, parent_live, report)))
-        return self.hibernation_facts(reg, unread=unread, restart_since=tracked.get("restart_since", 0))
+    def write_card(self, reg, spawn, parent, live, born):
+        """What the stopped worker leaves behind (see workercard). A failure here must not undo the stop."""
+        path = self.base / "cards" / (reg["session_id"] + ".json")
+        by = spawn.get("spawned_by") or {}
+        to = parent or {"name": by.get("name"), "session_id": by.get("session_id"), "rooms": reg.get("rooms")}
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            found = workercard.reports(lambda room: json_lines(self.base / "rooms" / (room + ".jsonl")),
+                                       parent_rooms(to), to.get("home_room"), reg["name"], to["name"],
+                                       born, epoch)
+            other = live.home and live.home != self.sessions.home
+            account = spawn.get("account") or ("b" if other else "a") if reg.get("cli") != "codex" else None
+            card = workercard.build(reg=reg, spawn=spawn, parent=to, path=live.path, account=account,
+                                    stopped=datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
+                                    reports=found, earlier=object_at(path))
+            keepalive.write_json(str(path), card)
+        except Exception as error:
+            self.log(f"no card for {reg['name']} [{reg['session_id'][:8]}]: {type(error).__name__}: {error}")
 
     def store_retirement(self, parent, reg, live, hours):
         room = parent.get("home_room")
@@ -785,11 +796,25 @@ class Watchdog:
                 out.write((json.dumps(record, ensure_ascii=False) + "\n").encode())
                 os.fsync(out.fileno())
 
-    def retire(self, reg, parent, parent_live, born, tracked):
+    def retire(self, reg, spawn, parent, seen, born, tracked):
         if (self.reaper_paused and not self.dry) or tracked.get("retired"):
             return False
-        blocker, live, idle_seconds = self.retirement_facts(reg, parent, parent_live, born, tracked)
+        if seen.status != "idle":        # nothing to stop: spare the fresh look at every session
+            if self.dry and seen.status in LIVE:
+                self.log(f"keeps worker {reg['name']}: status {seen.status}")
+            return False
+        since = tracked.get("restart_since", 0)
+        blocker, live, idle_seconds = self.hibernation_facts(reg, restart_since=since)
+        unknown = blocker if blocker and blocker.startswith("background terminals unknown") else None
+        if unknown and tracked.get("unknown") != unknown:       # once, not in every pass
+            self.log(f"can't tell whether worker {reg['name']} [{reg['session_id'][:8]}] is finished: {unknown}")
+        if unknown:
+            tracked["unknown"] = unknown
+        else:
+            tracked.pop("unknown", None)
         if blocker:
+            if self.dry and live.status in LIVE:
+                self.log(f"keeps worker {reg['name']}: {blocker} (idle {int(idle_seconds // 60)}m)")
             return False
         hours = max(1, int(idle_seconds // 3600))
         if self.dry:
@@ -801,10 +826,9 @@ class Watchdog:
         if current and current != reg:
             return False
         self.refresh_lifecycle()
-        if registration(self.base, parent["name"]) != parent or inactive(self.entries, parent):
+        if parent and (registration(self.base, parent["name"]) != parent or inactive(self.entries, parent)):
             return False
-        parent_live = self.sessions.get(parent, refresh=True)
-        blocker, live, idle_seconds = self.retirement_facts(reg, parent, parent_live, born, tracked)
+        blocker, live, idle_seconds = self.hibernation_facts(reg, restart_since=since)
         if blocker:
             return False
         hours = max(1, int(idle_seconds // 3600))
@@ -819,7 +843,9 @@ class Watchdog:
         if not retired:
             self.log(f"could not retire idle worker {reg['name']} [{reg['session_id'][:8]}]: {detail}")
             return False
-        self.store_retirement(parent, reg, live, hours)
+        self.write_card(reg, spawn, parent, live, born)
+        if parent:
+            self.store_retirement(parent, reg, live, hours)
         tracked["retired"] = {"at": self.now, "hours": hours}
         self.log(f"retired idle worker {reg['name']} [{reg['session_id'][:8]}] after {hours}h")
         self.save()
@@ -835,9 +861,11 @@ class Watchdog:
             return
         by = spawn.get("spawned_by") or {}
         parent = self.find_parent(by)
-        if not parent or inactive(self.entries, parent):
+        # A worker whose parent is gone or done gets no notices, but it still ends when it is idle.
+        orphan = not parent or inactive(self.entries, parent)
+        if orphan and spawn.get("role") != "worker":
             return
-        if parent["name"] == name or parent["session_id"] == sid:
+        if parent and (parent["name"] == name or parent["session_id"] == sid):
             return
         reg = registration(self.base, name)
         if reg and reg["session_id"] != sid:
@@ -848,7 +876,7 @@ class Watchdog:
                 reg.update(delivery="codexd", term_backend="bg")
         if inactive(self.entries, reg):
             return
-        parent_live = self.parent_status(parent)
+        parent_live = SessionState("unknown") if orphan else self.parent_status(parent)
         live = self.sessions.get(reg)
         is_worker = worker_role(spawn, live.cwd or spawn.get("dir") or "", parent_live.cwd or parent.get("cwd"),
                                 sess_entry(self.entries, reg))
@@ -889,7 +917,7 @@ class Watchdog:
         if live.status != previous:
             tracked.update(status=live.status, state_since=self.now)
         start = turn.start or tracked.get("busy_since", 0)
-        if self.retire(reg, parent, parent_live, born, tracked):
+        if self.retire(reg, spawn, None if orphan else parent, live, born, tracked) or orphan:
             return
         if parent_live.status not in LIVE:
             return
@@ -1028,6 +1056,8 @@ class Watchdog:
                     self.log(f"could not process {path.stem}: {type(error).__name__}: {error}")
             self.hibernate_background_sessions()
             self.clear_finished_workers(paths)
+            if self.sessions.daemon_failed:
+                self.log(f"Codex workers not looked at in this pass, {self.sessions.daemon_failed}")
             self.save()
             if self.dry:
                 self.log(f"workerwatch dry run: {self.dry_notices} proposed notices from {len(paths)} spawn records; "

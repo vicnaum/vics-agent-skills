@@ -56,7 +56,9 @@ class RPC:
             self._upgrade(path)
             self.s.settimeout(60)
             self.n = 0
-            self.call("initialize", {"clientInfo": {"name": "agent-chat", "version": "1"}})
+            # thread/backgroundTerminals/list is refused without this capability.
+            self.call("initialize", {"clientInfo": {"name": "agent-chat", "version": "1"},
+                                     "capabilities": {"experimentalApi": True}})
             self._send({"jsonrpc": "2.0", "method": "initialized"})
         except BaseException:
             self.s.close()
