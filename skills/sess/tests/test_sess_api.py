@@ -41,3 +41,47 @@ class ProfileStopTest(unittest.TestCase):
                 (Path(state) / "claude-permissions.json").write_text('{"source": "plan"}')
                 sess.park_permission(state, "child", "source")
                 self.assertIn("--permission-mode plan", sess.park_resume_hint("child", bg, "/tmp", "name"))
+
+
+class DiscoveryTest(unittest.TestCase):
+    def test_listing_changes_and_duplicate_winner(self):
+        import sess_branches as branches
+
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first, second = home / "projects/a", home / "projects/b"
+        first.mkdir(parents=True)
+        second.mkdir()
+        sid = "11111111-1111-4111-8111-111111111111"
+        sibling = "22222222-2222-4222-8222-222222222222"
+        a, b = first / (sid + ".jsonl"), second / (sid + ".jsonl")
+
+        def read():
+            return branches.transcript_facts([sid], claude_home=home)
+
+        self.assertEqual(read(), {})
+        a.write_text("{}\n")
+        b.write_text("{}\n")
+        os.utime(a, (100, 100))
+        os.utime(b, (101, 101))
+        self.assertEqual(read()[sid]["path"], str(b))
+        with patch.object(branches.os, "scandir", wraps=os.scandir) as scan:
+            os.utime(a, (102, 102))
+            self.assertEqual(read()[sid]["path"], str(a))
+            self.assertFalse(any(call.args[0] in (first, second) for call in scan.call_args_list))
+        other = first / (sibling + ".jsonl")
+        other.touch()
+        self.assertIn(sibling, read())
+        sidecar = a.with_suffix(".jsonl.stripper.json")
+        sidecar.write_text('{"source":"' + sibling + '.jsonl"}')
+        self.assertEqual(read()[sid]["parent"], sibling)
+        sidecar.write_text("{}")
+        self.assertIsNone(read()[sid]["parent"])
+        a.unlink()
+        self.assertEqual(read()[sid]["path"], str(b))
+        self.assertNotIn(sibling, read())
+        extra = home / "extra"
+        duplicate = extra / "projects/c" / b.name
+        duplicate.parent.mkdir(parents=True)
+        duplicate.touch()
+        with self.assertRaisesRegex(ValueError, "Multiple Claude profiles"):
+            branches.transcript_facts([sid], claude_home=home, extra_homes=(extra,))

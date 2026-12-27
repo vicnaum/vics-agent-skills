@@ -226,32 +226,57 @@ def _read_fact(path, signature, sidecar, sidecar_signature):
                 parent_corrected=bool(marked_parent and parent != marked_parent), marked=marked_parent)
 
 
+@lru_cache(maxsize=1024)
+def _project_transcripts(directory, stamp):
+    """Only the directory listing is reusable. An append changes no directory times."""
+    with os.scandir(directory) as entries:
+        return tuple((e.name[:-6], directory / e.name) for e in entries
+                     if e.name.endswith(".jsonl") and SESSION_ID.fullmatch(e.name[:-6]))
+
+
+def _transcripts(root):
+    for directory in root.glob("*"):
+        try:
+            st = directory.stat()
+            stamp = st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+            for sid, path in _project_transcripts(directory, stamp):
+                yield sid, directory, path
+        except OSError:
+            continue  # like glob, skip missing, unreadable and non-directory entries
+
+
 def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME, extra_homes=()):
     """Index all forks in the selected projects, even if a kept branch has aged out."""
     if not sids and not paths:
         return {}
-    # A session id can exist in several project folders (older Claude copied a session when it was resumed from
-    # another folder): keep the most recently written copy, which is the one that continued.
+    # Reconsider duplicate paths on every pass: either copy can become the newest.
     indexed = {}
     for home in (claude_home, *extra_homes):
-        for p in (home / "projects").glob("*/*.jsonl"):
-            if SESSION_ID.fullmatch(p.stem) and (home == claude_home or p.resolve().is_relative_to(home / "projects")):
-                other = indexed.get(p.stem)
+        root = home / "projects"
+        for sid, directory, path in _transcripts(root):
+            if home != claude_home and not path.resolve().is_relative_to(root):
+                continue
+            other = indexed.get(sid)
+            if other:
+                previous = other[1]
+                if not previous.is_relative_to(home):
+                    raise ValueError(f"Multiple Claude profiles contain session {sid}")
                 try:
-                    if other is not None and not other.is_relative_to(home):
-                        raise ValueError(f"Multiple Claude profiles contain session {p.stem}")
-                    if other is None or p.stat().st_mtime > other.stat().st_mtime:
-                        indexed[p.stem] = p
+                    if path.stat().st_mtime <= previous.stat().st_mtime:
+                        continue
                 except OSError:
                     continue
-    indexed.update((p.stem, p) for p in map(Path, paths))
-    dirs = {indexed[sid].parent for sid in sids if sid in indexed}
-    dirs.update(Path(p).parent for p in paths)
-    pending = deque(p for p in indexed.values() if p.parent in dirs)
+            indexed[sid] = directory, path
+    dirs = set()
+    for path in map(Path, paths):
+        indexed[path.stem] = path.parent, path
+        dirs.add(path.parent)
+    dirs.update(indexed[sid][0] for sid in sids if sid in indexed)
+    pending = deque((sid, path) for sid, (directory, path) in indexed.items() if directory in dirs)
     facts = {}
     while pending:
-        path = pending.popleft()
-        if path.stem in facts:
+        sid, path = pending.popleft()
+        if sid in facts:
             continue
         sidecar = path.with_suffix(".jsonl.stripper.json")
         try:
@@ -261,9 +286,10 @@ def transcript_facts(sids, paths=(), *, claude_home=CLAUDE_HOME, extra_homes=())
             fact = _read_fact(path, signature, sidecar, _signature(sidecar))
         except OSError:
             continue  # transient file/permission error; the next read can try again
-        facts[path.stem] = {**fact, "path": str(path)}
-        if fact["parent"] in indexed and fact["parent"] not in facts:
-            pending.append(indexed[fact["parent"]])
+        facts[sid] = {**fact, "path": str(path)}
+        parent = fact["parent"]
+        if parent in indexed and parent not in facts:
+            pending.append((parent, indexed[parent][1]))
     return facts
 
 
