@@ -548,6 +548,8 @@ def cmd_strip_all(args):
     if kept and kept["from_pos"] is not None:
         args.to_pos = kept["from_pos"] - 1 if args.to_pos is None else min(args.to_pos, kept["from_pos"] - 1)
     mail = None
+    if getattr(args, "messages_only", False):      # no mail stays, only the table of who wrote
+        args.mail, args.mail_keep_hours, args.mail_keep_each = True, 0, 0
     if args.mail:
         from lib.chain import load_session
         mail = _mail_pass(args, load_session(args.session), keep=keep)
@@ -585,6 +587,10 @@ def cmd_strip_all(args):
             no_backup=True,  # already backed up above
             keep=keep,
         )
+
+    if getattr(args, "messages_only", False):
+        from lib.messages_only import apply
+        print(f"Messages only: {apply(args.session, args.dry_run, keep)}")
 
     _reset_usage_after_strip(args.session, args.dry_run,
                              enabled=not getattr(args, "no_usage_reset", False),
@@ -1035,6 +1041,9 @@ def main():
     p_strip_all.add_argument("--keep-messages", type=int, default=0, metavar="N",
                              help="Leave the last N messages untouched (the user's, the session's own, agent mail), "
                                   "with the tool calls, results and reminders between them")
+    p_strip_all.add_argument("--messages-only", action="store_true",
+                             help="Leave only the user's messages and the agent's text: no tool calls, agent mail, hook "
+                                  "output, command echoes or notices (the untouched last messages stay whole)")
     p_strip_all.add_argument("--mail", action="store_true", help="Replace old agent-chat deliveries with recoverable stubs")
     p_strip_all.add_argument("--mail-keep-hours", type=float, default=6)
     p_strip_all.add_argument("--mail-keep-each", type=int, default=3)
