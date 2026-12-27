@@ -69,6 +69,23 @@ class DropGroups(unittest.TestCase):
         rows = add_files(rows, {"/a/b": "read"}, walk_active_chain(rows), {flag, a, end})
         self.assertEqual(walk_active_chain(rows)[1]["uuid"], a)
 
+    def test_the_error_a_conversation_ended_on_stays(self):
+        human = {"origin": {"kind": "human"}, "promptSource": "typed"}
+        error = lambda: self.agent({"type": "text", "text": "Prompt is too long"}, isApiErrorMessage=True)
+        a = self.user("Hi", **human)
+        error()     # answered later: only a notice
+        b = self.user("Again", **human)
+        self.agent({"type": "tool_use", "id": "t1", "name": "Read", "input": {}})
+        self.add("user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]})
+        error()     # the same turn, tried twice: one is enough
+        end = error()
+        self.add("system", subtype="informational", content="n")
+        self.user("<local-command-stdout>ok</local-command-stdout>")
+        for keep in (), {end}:
+            rows = [dict(r) for r in self.rows]
+            left, _ = drop_groups(rows, set(GROUPS), keep, protect=set())
+            self.assertEqual([r["uuid"] for r in walk_active_chain(left)], [a, b, end])
+
     def test_each_group_alone(self):
         human = {"origin": {"kind": "human"}, "promptSource": "typed"}
         a = self.user("Hi", **human)

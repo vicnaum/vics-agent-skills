@@ -6,7 +6,7 @@
   notices  notices of Claude Code (flags, model changes, retries), command echoes, notes of Simmer
 
 What the user wrote, the agent's text, and what Claude Code needs to run (instructions, tool lists, compact
-boundaries, records of finished background tasks) always stay.
+boundaries, records of finished background tasks) always stay. So does an error that the conversation ended on.
 """
 import copy
 import os
@@ -54,6 +54,14 @@ def _is_mail(record):
 
 def group_of(record, seen):
     """The group a record belongs to, or None: it stays. Asked newest first; `seen` holds what came before."""
+    group = _group_of(record, seen)
+    if (record.get("type") in ("user", "assistant") and group != "notices" and not record.get("isSidechain")
+            and not record.get("isMeta")):
+        seen.add("message")
+    return group
+
+
+def _group_of(record, seen):
     kind = record.get("type")
     if (not record.get("uuid") or record.get("isSidechain") or is_compact_boundary(record)
             or record.get("isCompactSummary")):
@@ -76,7 +84,8 @@ def group_of(record, seen):
         return "hooks"
     if kind == "assistant":
         if record.get("isApiErrorMessage"):
-            return "notices"
+            # The error the conversation stopped on ("Prompt is too long") says that its last turn is unfinished.
+            return "notices" if "message" in seen else None
         return None if any(b.get("type") == "text" and (b.get("text") or "").strip() for b in _blocks(record)) else "calls"
     if kind == "user":
         texts = [b.get("text") or "" for b in _blocks(record) if b.get("type") == "text"]
