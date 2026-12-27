@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workerwatch as watch
 REAL_RPC = watch.codexd.RPC
+real_attached_viewer = watch.attached_viewer
 from test_terminal_ownership import FixtureCase, OTHER, TID
 
 
@@ -38,6 +39,8 @@ class WorkerWatchTest(unittest.TestCase):
                         dict(sessionId='child', cwd='/project/sub', status='idle', kind='bg')]
         self.threads = {}
         self.rpc = self.enterContext(patch.object(watch.codexd, 'RPC')).return_value
+        # The real one asks this Mac: its processes and the "ps is frozen" marker of the live watchdog.
+        self.enterContext(patch.object(watch, 'attached_viewer', return_value=False))
         self.rpc.call.side_effect = lambda method, args: {'thread': self.threads[args['threadId']]}
         self.enterContext(patch.dict('os.environ', {'SESS_DIR': str(self.claude / 'sess')}))
         self.put(self.base / 'registry/lead.json', self.parent)
@@ -332,9 +335,10 @@ class WorkerWatchTest(unittest.TestCase):
                    '102 /opt/claude attach job-other\n'
                    '103 /bin/zsh -c echo claude attach job-child\n')
         result = CompletedProcess([], 0, listing, '')
-        with patch.object(watch.subprocess, 'run', return_value=result):
-            self.assertTrue(watch.attached_viewer('job-child'))
-            self.assertFalse(watch.attached_viewer('missing-job'))
+        with patch.object(watch.subprocess, 'run', return_value=result), \
+             patch.object(watch.os.path, 'expanduser', return_value=str(self.base)):
+            self.assertTrue(real_attached_viewer('job-child'))
+            self.assertFalse(real_attached_viewer('missing-job'))
 
     def test_second_profile_and_duplicate_holder(self):
         b = self.claude.parent / "b"
@@ -477,8 +481,14 @@ class WorkerWatchTest(unittest.TestCase):
         first = {'type': 'user', 'uuid': 'u1', 'timestamp': self.stamp(-9000), 'message': {'content': kickoff}}
         edit = {'type': 'assistant', 'uuid': 'a1', 'timestamp': self.stamp(-8000), 'message': {'model': 'claude-test', 'content': [
             {'type': 'tool_use', 'id': 't', 'name': 'Edit', 'input': {'file_path': '/project/a.py'}},
-            {'type': 'tool_use', 'id': 'r', 'name': 'Read', 'input': {'file_path': '/project/only-read.py'}}]}}
-        path.write_text(json.dumps(first) + '\n' + json.dumps(edit) + '\n' + path.read_text())
+            {'type': 'tool_use', 'id': 'r', 'name': 'Read', 'input': {'file_path': '/project/only-read.py'}},
+            {'type': 'tool_use', 'id': 'f', 'name': 'Edit', 'input': {'file_path': '/project/failed.py'}},
+            {'type': 'tool_use', 'id': 'n', 'name': 'Write', 'input': {'file_path': '/project/no-result.py'}}]}}
+        result = {'type': 'user', 'timestamp': self.stamp(-7999), 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 't', 'content': 'ok'}, {'type': 'tool_result', 'tool_use_id': 'r', 'content': 'x'},
+            {'type': 'tool_result', 'tool_use_id': 'f', 'is_error': True, 'content': 'String not found'}]}}
+        path.write_text(json.dumps(first) + '\n' + json.dumps(edit) + '\n' + json.dumps(result) + '\n'
+                        + path.read_text())
         self.spawn['at'] = self.stamp(-9100)
         self.put(self.base / 'spawns/child.json', self.spawn)
         self.mail(-9500, message='from an older worker of this name')
@@ -793,6 +803,35 @@ class WorkerWatchTest(unittest.TestCase):
             self.run_watch(600, dry=True)
         self.assertIn('keeps worker kid: background terminals unknown', printed.getvalue())
 
+    def test_codex_answer_of_another_shape_keeps_the_worker_and_is_logged(self):
+        for number, answer in enumerate(({}, {'data': None}, {'terminals': [{'pid': 1}]}, [], None)):
+            with self.subTest(answer=answer):
+                self.make_retireable_codex()
+                self.rpc.call.side_effect = lambda method, args: (
+                    answer if method == 'thread/backgroundTerminals/list' else {'thread': self.threads[args['threadId']]})
+                with patch.object(watch, 'request_sess_release') as release:
+                    self.run_watch(number * 300)
+                release.assert_not_called()
+                self.assertIn(f'unexpected answer {answer}', (self.base / 'workerwatch.log').read_text())
+
+    def test_refusal_at_the_last_look_is_logged_too(self):
+        self.make_retireable_codex()
+        answers = iter([{'data': []}])
+
+        def rpc(method, args):
+            if method == 'thread/backgroundTerminals/list':
+                try:
+                    return next(answers)
+                except StopIteration:
+                    raise RuntimeError('refused late') from None
+            return {'thread': self.threads[args['threadId']]}
+
+        self.rpc.call.side_effect = rpc
+        with patch.object(watch, 'request_sess_release') as release:
+            self.run_watch()
+        release.assert_not_called()
+        self.assertIn('refused late', (self.base / 'workerwatch.log').read_text())
+
     def test_pass_without_codex_says_so(self):
         self.make_retireable_codex()
         self.rpc.call.side_effect = TimeoutError('timed out')
@@ -814,11 +853,17 @@ class WorkerWatchTest(unittest.TestCase):
         path = self.base / 'rollout.jsonl'
         item = lambda **p: json.dumps({'type': 'response_item', 'timestamp': self.stamp(0), 'payload': p}) + '\n'
         say = lambda role, text, kind, rid: item(type='message', role=role, id=rid, content=[{'type': kind, 'text': text}])
+        def patch_call(call, text, output):
+            return (item(type='custom_tool_call', name='exec', call_id=call, input=text)
+                    + item(type='custom_tool_call_output', call_id=call, output=[{'type': 'input_text', 'text': output}]))
+
         path.write_text(
             say('user', '<environment_context>x</environment_context>', 'input_text', 'm0')
             + say('user', 'You are a fresh agent. Your task: Port it.', 'input_text', 'm1')
-            + item(type='custom_tool_call', name='exec', input='text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/a.py\n@@`))')
-            + item(type='function_call', name='shell', arguments=json.dumps({'command': ['apply_patch', '*** Add File: b.md\n+x']}))
+            + patch_call('1', 'text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/a.py\n@@\n*** End Patch`))', 'Script completed\nOutput:')
+            + patch_call('2', 'const p = "*** Begin Patch\\n*** Add File: b.md\\n+x\\n*** End Patch"; await tools.apply_patch(p)', 'Script completed')
+            + patch_call('3', 'tools.apply_patch(`*** Begin Patch\n*** Update File: failed.py\n@@`)', 'Script failed\nError: no match')
+            + patch_call('4', 'exec_command({cmd: "grep -n \'*** Update File: mentioned.py\' apply_patch.log"})', 'Script completed')
             + say('assistant', 'Ported.', 'output_text', 'm2'))
         task, last, files = watch.workercard.read_transcript(path, 'codex')
         self.assertEqual((task['text'], task['record'], last['text'], files), ('Port it.', 'm1', 'Ported.', ['src/a.py', 'b.md']))

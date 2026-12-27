@@ -236,7 +236,7 @@ path. If Codex doesn't say whether a worker has background terminals, the worker
 
 **Worker cards.** When a worker is stopped, `~/.claude/agent-chat/cards/<session-id>.json` keeps what it leaves
 behind, without a model: name, parent, folder, transcript, the task, all its reports to the parent (oldest first),
-its last message and the files it edited with edit tools or patches (not those changed by shell commands). Texts are
+its last message and the files it edited with edit tools or patches that worked (not those changed by shell commands). Texts are
 word for word with the record or room line they come from; a text over 100,000 characters has `cut: true` and its `length`.
 Set `HIBERNATE_AFTER_MIN` to change the threshold. The existing
 `~/.claude/agent-chat/workerreaper.off` switch pauses both worker retirement and

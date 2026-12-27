@@ -419,7 +419,9 @@ class Sessions:
             try:
                 result = self.rpc.call("thread/backgroundTerminals/list", {"threadId": agent["session_id"],
                                                                             "limit": 1})
-                return bool(result.get("data"))
+                if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                    raise ValueError(f"unexpected answer {str(result)[:120]}")
+                return bool(result["data"])
             except (OSError, ValueError, RuntimeError, KeyError) as error:
                 return f"background terminals unknown: {error}"
         if not live.path:
@@ -796,6 +798,15 @@ class Watchdog:
                 out.write((json.dumps(record, ensure_ascii=False) + "\n").encode())
                 os.fsync(out.fileno())
 
+    def note_unknown(self, reg, blocker, tracked):
+        """Say it when nobody can tell whether a worker is finished: once, not in every pass."""
+        unknown = blocker if blocker and blocker.startswith("background terminals unknown") else None
+        if not unknown:
+            tracked.pop("unknown", None)
+        elif tracked.get("unknown") != unknown:
+            tracked["unknown"] = unknown
+            self.log(f"can't tell whether worker {reg['name']} [{reg['session_id'][:8]}] is finished: {unknown}")
+
     def retire(self, reg, spawn, parent, seen, born, tracked):
         if (self.reaper_paused and not self.dry) or tracked.get("retired"):
             return False
@@ -805,13 +816,7 @@ class Watchdog:
             return False
         since = tracked.get("restart_since", 0)
         blocker, live, idle_seconds = self.hibernation_facts(reg, restart_since=since)
-        unknown = blocker if blocker and blocker.startswith("background terminals unknown") else None
-        if unknown and tracked.get("unknown") != unknown:       # once, not in every pass
-            self.log(f"can't tell whether worker {reg['name']} [{reg['session_id'][:8]}] is finished: {unknown}")
-        if unknown:
-            tracked["unknown"] = unknown
-        else:
-            tracked.pop("unknown", None)
+        self.note_unknown(reg, blocker, tracked)
         if blocker:
             if self.dry and live.status in LIVE:
                 self.log(f"keeps worker {reg['name']}: {blocker} (idle {int(idle_seconds // 60)}m)")
@@ -829,6 +834,7 @@ class Watchdog:
         if parent and (registration(self.base, parent["name"]) != parent or inactive(self.entries, parent)):
             return False
         blocker, live, idle_seconds = self.hibernation_facts(reg, restart_since=since)
+        self.note_unknown(reg, blocker, tracked)
         if blocker:
             return False
         hours = max(1, int(idle_seconds // 3600))

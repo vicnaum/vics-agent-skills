@@ -9,7 +9,9 @@ import re
 MAX_TEXT = 100_000
 MAX_FILES = 200
 TASK = " Your task: "        # where the spawn kickoff ends and the parent's own words begin
-PATCHED = re.compile(r"\*\*\* (?:Add|Update|Delete) File: ([^\n]+)")
+PATCH = re.compile(r"\*\*\* Begin Patch\n(.*?)(?:\n\*\*\* End Patch|\Z)", re.S)
+PATCHED = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: ([^\n]+)", re.M)
+WORKED = re.compile(r"\AScript completed\b|\bExit code: 0\b|\"exit_code\": ?0\b|\ASuccess\b|\ADone!", re.I)
 EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 
 
@@ -39,40 +41,53 @@ def _strings(value):
 
 
 def _claude(row):
-    """-> (speaker, text, record id, edited paths) of one transcript record."""
+    """-> (speaker, text, record id, {call id: paths it wants to edit}, {call id: did it work})."""
     kind, msg = row.get("type"), row.get("message") or {}
-    if kind not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
-        return None, "", None, []
+    if (kind not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta")
+            or msg.get("model") == "<synthetic>"):
+        return None, "", None, {}, {}
     content = msg.get("content")
-    if kind == "assistant" and msg.get("model") == "<synthetic>":
-        return None, "", None, []
-    paths = [(b.get("input") or {}).get("file_path") or (b.get("input") or {}).get("notebook_path")
-             for b in content or [] if isinstance(b, dict) and b.get("type") == "tool_use"
-             and b.get("name") in EDIT_TOOLS] if kind == "assistant" and isinstance(content, list) else []
-    return kind, _text(content, {"text"}), row.get("uuid"), paths
+    calls, done = {}, {}
+    for b in content if isinstance(content, list) else []:
+        if not isinstance(b, dict):
+            continue
+        if kind == "assistant" and b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
+            value = b.get("input") or {}
+            calls[b.get("id")] = [value.get("file_path") or value.get("notebook_path")]
+        elif kind == "user" and b.get("type") == "tool_result":
+            done[b.get("tool_use_id")] = not b.get("is_error")
+    return kind, _text(content, {"text"}), row.get("uuid"), calls, done
 
 
 def _codex(row):
     p = row.get("payload") or {}
     if row.get("type") != "response_item":
-        return None, "", None, []
-    if p.get("type") == "message" and p.get("role") in ("user", "assistant"):
-        return p["role"], _text(p.get("content"), {"input_text", "output_text"}), p.get("id"), []
-    if p.get("type") in ("custom_tool_call", "function_call"):
+        return None, "", None, {}, {}
+    kind = p.get("type")
+    if kind == "message" and p.get("role") in ("user", "assistant"):
+        return p["role"], _text(p.get("content"), {"input_text", "output_text"}), p.get("id"), {}, {}
+    if kind in ("custom_tool_call", "function_call"):
         value = p.get("input") or p.get("arguments") or ""
         try:
             value = json.loads(value)       # a function call carries its arguments as JSON
         except (TypeError, ValueError):
             pass
-        found = [path for text in _strings(value) for path in PATCHED.findall(text.replace("\\n", "\n"))]
-        return None, "", None, found
-    return None, "", None, []
+        texts = [text.replace("\\n", "\n") for text in _strings(value)]
+        # Only what is handed to apply_patch as a patch, not a command that merely mentions its headers.
+        found = [path for text in texts for block in PATCH.findall(text) for path in PATCHED.findall(block)
+                 ] if p.get("name") == "apply_patch" or any("apply_patch" in text for text in texts) else []
+        return None, "", None, {p.get("call_id"): found} if found else {}, {}
+    if kind in ("custom_tool_call_output", "function_call_output"):
+        head = _text(p.get("output"), {"input_text", "output_text", "text"})[:400]
+        return None, "", None, {}, {p.get("call_id"): bool(WORKED.search(head))}
+    return None, "", None, {}, {}
 
 
 def read_transcript(path, cli):
-    """-> (task, last message, edited files). Files changed through shell commands are not known here."""
+    """-> (task, last message, edited files). A file counts once the result says that the edit worked. Files
+    changed through shell commands are not known here."""
     task = last = None
-    files = {}
+    files, calls = {}, {}
     read = _codex if cli == "codex" else _claude
     with Path(path).open("rb") as stream:
         for line in stream:
@@ -82,8 +97,12 @@ def read_transcript(path, cli):
                 continue
             if not isinstance(row, dict):
                 continue
-            speaker, text, record, paths = read(row)
-            files.update((p.strip(), None) for p in paths if isinstance(p, str) and p.strip())
+            speaker, text, record, wanted, done = read(row)
+            calls.update(wanted)
+            for call, worked in done.items():
+                paths = calls.pop(call, [])
+                if worked:
+                    files.update((p.strip(), None) for p in paths if isinstance(p, str) and p.strip())
             if not text.strip():
                 continue
             if speaker == "assistant":
