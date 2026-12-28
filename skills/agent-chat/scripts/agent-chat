@@ -1056,7 +1056,24 @@ cc_ready() { # letter of a further account -> rc 0 when sessions may start there
       return 1
     }
   fi
-  $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$home")" >/dev/null 2>&1
+  $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$home")" >/dev/null 2>&1 || return 1
+  # One login under two letters would share its limits: sess starts nothing on the later one.
+  local own other
+  own=$(cc_login "$home") || return 0
+  for other in "${CC_ROOTS[@]}"; do
+    [ "$other" != "$home" ] || return 0
+    if [ "$(cc_login "$other")" = "$own" ]; then
+      echo "$(cc_label "$1") has the same login as $(cc_label "$(cc_letter_of "$other")"). Log in to it with another account." >&2
+      return 1
+    fi
+  done
+}
+
+cc_login() { # config folder -> whose login it holds, rc 1 without one
+  local config
+  config=$(cc_global_config "$1")
+  [ "$1" != "$HOME/.claude" ] || config="$HOME/.claude.json"
+  $JQ -er '.oauthAccount | select(.accountUuid) | "\(.accountUuid) \(.organizationUuid)"' "$config" 2>/dev/null
 }
 
 cc_job_home() {

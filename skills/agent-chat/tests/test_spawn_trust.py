@@ -170,6 +170,18 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account LETTER --cmd "$CLAU
                 self.assertIn("Remote Control off", result.stderr)
         self.assertFalse((self.home / ".claude.json").exists())
 
+    def test_the_same_login_under_two_letters_is_refused(self):
+        def log_in(path, uuid):
+            path.write_text(json.dumps({"remoteControlAtStartup": False, "oauthAccount": {
+                "accountUuid": uuid, "organizationUuid": "org"}}))
+        log_in(self.home / ".claude.json", "one")
+        log_in(self.b / ".claude.json", "two")
+        self.assertEqual(self.shell(f"cc_ready {self.letter}").returncode, 0)
+        log_in(self.b / ".claude.json", "one")
+        result = self.shell(f"cc_ready {self.letter}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("same login as Claude A", result.stderr)
+
     def test_an_account_that_is_not_set_up_is_refused(self):
         for letter in ("e", "ab", "B", ""):
             with self.subTest(letter):
