@@ -1132,6 +1132,15 @@ else:
 PY_MODE
 }
 
+cc_sess_hooks() { # command -> with sess's hooks, unless it names its own settings
+  local first="${1%% *}" hooks="$SESS_STATE/hooks-settings.json"
+  case " $1 " in *" --settings "*|*" --settings="*) printf '%s\n' "$1"; return;; esac
+  if [ "$(basename "$first")" != claude ] || [ ! -f "$hooks" ]; then printf '%s\n' "$1"; return; fi
+  local add; add="--settings $(sq "$hooks")"
+  [ ! -d "$SESS_STATE/mod" ] || case " $1 " in *" --plugin-dir"*) ;; *) add="$add --plugin-dir $(sq "$SESS_STATE/mod")";; esac
+  printf '%s %s%s\n' "$first" "$add" "${1#"$first"}"
+}
+
 cc_account_command() { # letter command -> the command with that account's hook settings
   python3 - "$2" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" "$(cc_root_of "$1")" "$1" <<'PY_B'
 import json
@@ -2774,6 +2783,9 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
     cc_ready "$spawn_account" || die "spawn: $(cc_label "$spawn_account") needs a separate config in sess settings with Remote Control off"
     spawn_root=$(cc_root_of "$spawn_account")
     cmd=$(cc_account_command "$spawn_account" "$cmd") || die "spawn: invalid $(cc_label "$spawn_account") launch options"
+  elif [ "$cli" = claude ] && [ "$place" = bg ]; then
+    # A --cmd of the caller's own came without them: no question cards, and its dialogs only as terminal text.
+    cmd=$(cc_sess_hooks "$cmd")
   fi
   if [ "$cli" = claude ] && { [ -n "$spawn_root" ] || [ "${#CC_ROOTS[@]}" -gt 1 ] || [ -n "${CLAUDE_CONFIG_DIR:-}" ]; }; then
     cmd="$(cc_launch_prefix "$spawn_root")$cmd"

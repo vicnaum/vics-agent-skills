@@ -206,6 +206,23 @@ class LaunchTest(BackgroundCase):
         launched = self.trace.read_text()
         self.assertIn("claude --dangerously-skip-permissions --bg -n 'kid' 'You are a fresh agent.", launched)
 
+    def test_spawn_bg_with_an_own_command_gets_the_hooks_of_sess(self):
+        sess = self.home/'.claude/sess'; (sess/'mod').mkdir(parents=True, exist_ok=True)
+        (sess/'hooks-settings.json').write_text('{}')
+        def launched(command):
+            self.trace.write_text('')
+            r = self.shell('bg_launch() { echo "$2" >> "$TRACE"; echo abcd1234; }\n'
+                           f'cmd_spawn kid --bg --cmd {shlex.quote(command)}\n')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return shlex.split(self.trace.read_text())
+        args = launched("claude --model opus --allowed-tools 'Bash(git *)'")
+        self.assertEqual(args[args.index('--settings') + 1], str(sess/'hooks-settings.json'))
+        self.assertEqual(args[args.index('--plugin-dir') + 1], str(sess/'mod'))
+        self.assertEqual(args[args.index('--model') + 1:args.index('--model') + 4], ['opus', '--allowed-tools', 'Bash(git *)'])
+        args = launched('claude --settings /own.json')
+        self.assertEqual((args.count('--settings'), args[args.index('--settings') + 1]), (1, '/own.json'))
+        self.assertNotIn('--plugin-dir', args)
+
     def test_background_respawn_stops_only_the_proven_job_then_starts_fresh(self):
         r = self.shell(self.reg('bg', JOB) + 'cc_bin() { echo fakeclaude; }\n'
                        'fakeclaude() { echo "$*" >> "$TRACE"; }\n'
