@@ -162,12 +162,25 @@ def spawn_options(command):
     return options
 
 
+def daybreak_model(models, wanted):
+    """The model for a Daybreak thread: the wanted one if it offers Daybreak, else the first that does."""
+    def offers(m):
+        return (m.get("availableAccessPrograms") or {}).get("daybreakAvailability") == "available"
+    names = [m.get("model") or m.get("id") for m in models if offers(m)]
+    if not names:
+        raise ValueError("Daybreak is not available for this Codex account")
+    if wanted and wanted not in names:
+        raise ValueError(f"{wanted} does not offer Daybreak. These do: {', '.join(names)}")
+    return wanted or names[0]
+
+
 def cmd_start(args):
     parser = argparse.ArgumentParser(prog="codexd.py start", allow_abbrev=False)
     parser.add_argument("--dir", required=True)
     parser.add_argument("--name")
     parser.add_argument("--bypass", action="store_true")
     parser.add_argument("--model")
+    parser.add_argument("--daybreak", action="store_true")
     parser.add_argument("--codex-command")
     parser.add_argument("--prompt-file", type=Path)
     parser.add_argument("prompt", nargs="?", default="")
@@ -189,6 +202,9 @@ def cmd_start(args):
         params["model"] = model
     try:
         r = RPC()
+        if options.daybreak:
+            params["model"] = daybreak_model(r.call("model/list", {"includeHidden": False}).get("data") or [], model)
+            params["daybreakEnabled"] = True
         tid = r.call("thread/start", params)["thread"]["id"]
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as e:
         sys.exit(f"codexd: thread/start failed: {e}")

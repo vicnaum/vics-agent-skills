@@ -60,7 +60,7 @@
 #   agent-chat key <name> <key...>          send keys/shortcuts: escape (stop current work), enter,
 #                                           ctrl-c, tab, shift-tab, up/down/left/right, ctrl-b/o/r/t/v...
 #                                           e.g. remote slash command: type <n> "/compact" + key <n> enter
-#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>]
+#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>] [--daybreak]
 #                                           launch a NEW agent: new iTerm window, --tab = tab in your window,
 #                                           --pane = split next to you, --below = split under you,
 #                                           --of <agent|pane-id> = split that pane instead of yours
@@ -2726,8 +2726,8 @@ claim_spawn() {
   return "$rc"
 }
 
-cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>]
-  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto" spawn_account=a explicit_account=0 spawn_root=""
+cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>] [--daybreak]
+  local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto" spawn_account=a explicit_account=0 spawn_root="" daybreak=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --worker) role="worker"; shift;;
@@ -2741,6 +2741,7 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       --below) place="pane"; split="horizontal"; shift;;
       --of) [ -n "${2:-}" ] || die "spawn: --of needs an agent name or pane id"; of="$2"; shift 2;;
       --codex) cmd="codex"; shift;;
+      --daybreak) daybreak=1; shift;;
       --bg) place="bg"; shift;;
       --tmux) force_tmux=1; shift;;
       --no-trust) pretrust=0; shift;;
@@ -2752,7 +2753,7 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       *) [ -n "$name" ] && die "spawn: one name only"; name="$1"; shift;;
     esac
   done
-  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust] [--account <letter>]'
+  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust] [--account <letter>] [--daybreak]'
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || die "invalid agent name '$name'"
   [ -d "$dir" ] || die "no such directory: $dir"
   [ "$place" != bg ] || [ "$force_tmux" = 0 ] || die "spawn: --bg and --tmux are different placements — pick one"
@@ -2770,7 +2771,11 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       cmd=claude
     fi
   fi
+  if [ "$daybreak" = 1 ] && [ "$cmd_given" = 0 ]; then cmd="codex"; fi
   local cli; cli=$(cli_of_cmd "$cmd")
+  if [ "$daybreak" = 1 ] && { [ "$cli" != codex ] || [ "$place" != bg ]; }; then
+    die "spawn: --daybreak is for Codex workers without a window: --codex --bg --daybreak"
+  fi
 
   if [ "$explicit_account" = 1 ] && [ "$cli" != claude ]; then
     die "spawn: --account is for Claude Code"
@@ -2805,9 +2810,10 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
 
   if [ "$place" = bg ] && [ "$cli" = codex ]; then
     # Codex: a thread in the app-server daemon — no window; mail reaches it through `codex queue`
-    local tid rc=0
+    local tid rc=0 daybreak_flag=""
+    [ "$daybreak" = 0 ] || daybreak_flag="--daybreak"
     kickoff="You are a fresh agent. First, register on the local agent chat: agent-chat register $name — then check in with: agent-chat read.$instructions"
-    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" --codex-command "$cmd" -- "$kickoff") || rc=$?
+    tid=$(python3 "$CODEXD_PY" start --dir "$dir" --name "$name" --codex-command "$cmd" ${daybreak_flag:+"$daybreak_flag"} -- "$kickoff") || rc=$?
     if [ -n "$tid" ]; then
       publish_spawn "$record" "$tid" codex || echo "agent-chat: couldn't record spawn for $tid" >&2
     fi

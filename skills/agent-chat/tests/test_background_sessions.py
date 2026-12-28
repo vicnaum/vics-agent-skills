@@ -17,6 +17,9 @@ import time
 import unittest
 
 from test_terminal_ownership import FixtureCase, TID, OTHER
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import codexd  # noqa: E402
 
 JOB = 'f7e9d242'
 
@@ -222,6 +225,31 @@ class LaunchTest(BackgroundCase):
         args = launched('claude --settings /own.json')
         self.assertEqual((args.count('--settings'), args[args.index('--settings') + 1]), (1, '/own.json'))
         self.assertNotIn('--plugin-dir', args)
+
+    def test_daybreak_is_for_codex_workers_without_a_window(self):
+        stub = 'python3() { case "$*" in *codexd.py*start*) echo "$*" >> "$TRACE"; echo 01234567-89ab-7def-8123-456789abcdef;; *) command python3 "$@";; esac; }\n'
+        r = self.shell(stub + 'cmd_spawn kid --bg --daybreak --prompt "check it"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.trace.read_text(), r"--codex-command codex --daybreak -- You are a fresh agent")
+        self.trace.write_text('')
+        r = self.shell(stub + 'cmd_spawn kid --bg --codex --prompt "check it"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--daybreak", self.trace.read_text())
+        for wrong in ('--daybreak', '--bg --daybreak --cmd "claude"'):
+            r = self.shell(stub + f'cmd_spawn kid {wrong}\n')
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--daybreak is for Codex workers", r.stderr)
+
+    def test_daybreak_model_is_one_that_offers_it(self):
+        def model(name, access):
+            return {"model": name, "availableAccessPrograms": {"daybreakAvailability": access}}
+        models = [model("new", "unavailableForModel"), model("six", "available"), model("five", "available"), {"model": "bare"}]
+        self.assertEqual(codexd.daybreak_model(models, None), "six")
+        self.assertEqual(codexd.daybreak_model(models, "five"), "five")
+        with self.assertRaisesRegex(ValueError, "new does not offer Daybreak. These do: six, five"):
+            codexd.daybreak_model(models, "new")
+        with self.assertRaisesRegex(ValueError, "not available"):
+            codexd.daybreak_model(models[:1], None)
 
     def test_background_respawn_stops_only_the_proven_job_then_starts_fresh(self):
         r = self.shell(self.reg('bg', JOB) + 'cc_bin() { echo fakeclaude; }\n'
