@@ -120,6 +120,19 @@ def _resolve_title(base: str, project_dir: Path,
     return candidate
 
 
+_OWNERS = ("claude-accounts-more", "claude-accounts")
+
+
+def _owner(state, sid):
+    """The letter of the Claude account sess recorded for this session."""
+    for name in _OWNERS:
+        try:
+            return (state / name / sid).read_text().strip()
+        except FileNotFoundError:
+            pass
+    raise FileNotFoundError(sid)
+
+
 def _inherit_account(src, child):
     """Carry sess ownership before a fork becomes visible, including standalone strips."""
     if not all(re.fullmatch(r"[a-f0-9-]{36}", key) for key in (src.stem, child)):
@@ -128,7 +141,6 @@ def _inherit_account(src, child):
     state = Path(os.environ.get("SESS_DIR") or a / "sess").expanduser()
     if not state.is_dir():
         return
-    owners = state / "claude-accounts"
     # Native B sessions can be parked or stripped before the web collector sees them.
     # The sibling agent-chat module checks process start times, not just stale PID files.
     live = set()
@@ -146,7 +158,7 @@ def _inherit_account(src, child):
         if len(live) > 1:
             raise ValueError("Multiple live Claude profiles hold this session")
     try:
-        account = next(iter(live)) if live else (owners / src.stem).read_text().strip()
+        account = next(iter(live)) if live else _owner(state, src.stem)
     except FileNotFoundError:
         if src.resolve().is_relative_to((a / "projects").resolve()):
             account = "a"
@@ -161,11 +173,15 @@ def _inherit_account(src, child):
                 return
     if not re.fullmatch(r"[a-z]", account):
         raise ValueError("Invalid saved Claude account.")
+    # sess keeps letters after b apart: an older sess can't read them (claude_profiles.owner_folder).
+    folders = [state / name for name in _OWNERS]
+    owners, others = folders if account not in ("a", "b") else reversed(folders)
     owners.mkdir(exist_ok=True)
     for key in (src.stem, child) if live else (child,):
         with tempfile.NamedTemporaryFile(dir=owners, mode="w", delete=False) as out:
             out.write(account)
         os.replace(out.name, owners / key)
+        (others / key).unlink(missing_ok=True)
 
 
 def fork_session(session_path, *,
@@ -337,7 +353,7 @@ def resume_hint(sid, *, owner_sid=None):
     state = Path(os.environ.get("SESS_DIR") or home / "sess").expanduser()
     if re.fullmatch(r"[a-f0-9-]{36}", sid):
         try:
-            account = (state / "claude-accounts" / (owner_sid or sid)).read_text().strip()
+            account = _owner(state, owner_sid or sid)
             if account != "a":
                 return f"open {sid} in sess on Claude {account.upper()}"
         except FileNotFoundError:

@@ -84,7 +84,7 @@ class WorkerKickoffContract(unittest.TestCase):
 
 
 class AccountBSpawn(SpawnCase):
-    letter = "b"
+    letter, owners = "b", "claude-accounts"
 
     def setUp(self):
         super().setUp()
@@ -142,7 +142,7 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account LETTER --cmd "claud
         self.assertIn("--dangerously-skip-permissions", command)
         self.assertIn("--settings", command)
         self.assertNotIn("--remote-control", command)
-        self.assertEqual((self.a / "sess/claude-accounts" / PEER).read_text().strip(), self.letter)
+        self.assertEqual((self.a / "sess" / self.owners / PEER).read_text().strip(), self.letter)
         record = json.loads((self.home / "chat" / "spawns" / f"{PEER}.json").read_text())
         self.assertEqual((record["account"], record["role"], record["spawned_by"]["session_id"]), (self.letter, "worker", OLD))
         self.assertFalse((self.home / ".claude.json").exists())
@@ -184,7 +184,7 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account "{letter}"
 
 class AccountCSpawn(AccountBSpawn):
     """The same for a third account, with a working B and a broken D beside it."""
-    letter = "c"
+    letter, owners = "c", "claude-accounts-more"
 
     def others(self):
         b = self.home / "claude B"

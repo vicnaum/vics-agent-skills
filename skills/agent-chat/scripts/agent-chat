@@ -2663,10 +2663,14 @@ publish_spawn() { # <spawn-record JSON> <actual child session-id> <actual CLI>
   local sid="$2" file="$BASE/spawns/$2.json"
   case "$sid" in ""|*[!A-Za-z0-9_-]*) return 1;; esac
   if [ "$3" = claude ] && [[ "$sid" =~ ^[a-f0-9-]{36}$ ]]; then
-    local owner="$SESS_STATE/claude-accounts/$sid"
-    mkdir -p "$SESS_STATE/claude-accounts" || return 1
-    $JQ -er '.account // "a" | select(type == "string" and test("^[a-z]$"))' <<< "$1" > "$owner.tmp.$$" || return 1
-    mv "$owner.tmp.$$" "$owner" || return 1
+    local letter folder=claude-accounts other=claude-accounts-more
+    letter=$($JQ -er '.account // "a" | select(type == "string" and test("^[a-z]$"))' <<< "$1") || return 1
+    # sess keeps letters after b apart: an older sess can't read them (claude_profiles.owner_folder)
+    case "$letter" in a|b) ;; *) folder=claude-accounts-more; other=claude-accounts;; esac
+    local owner="$SESS_STATE/$folder/$sid"
+    mkdir -p "$SESS_STATE/$folder" || return 1
+    printf '%s\n' "$letter" > "$owner.tmp.$$" && mv "$owner.tmp.$$" "$owner" || return 1
+    rm -f "$SESS_STATE/$other/$sid"
   fi
   mkdir -p "$BASE/spawns" &&
     $JQ -e --arg sid "$sid" --arg cli "$3" '. + {session_id:$sid, cli:$cli}' <<< "$1" > "$file.tmp.$$" &&
@@ -3235,9 +3239,11 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
 # session with the job's saved options and the kickoff on its command line.
 spawn_account_of() {
   [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-  if [[ "$1" =~ ^[a-f0-9-]{36}$ ]] && [ -f "$SESS_STATE/claude-accounts/$1" ]; then
-    cat "$SESS_STATE/claude-accounts/$1"
-    return
+  local folder
+  if [[ "$1" =~ ^[a-f0-9-]{36}$ ]]; then
+    for folder in claude-accounts-more claude-accounts; do
+      [ ! -f "$SESS_STATE/$folder/$1" ] || { cat "$SESS_STATE/$folder/$1"; return; }
+    done
   fi
   $JQ -r '.account // empty' "$BASE/spawns/$1.json" 2>/dev/null
 }

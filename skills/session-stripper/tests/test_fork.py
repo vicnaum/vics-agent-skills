@@ -114,12 +114,16 @@ class TestForkBasics(unittest.TestCase):
             owners.mkdir()
             source = self.session_path.with_name(self.info["session_id"] + ".jsonl")
             source.write_bytes(self.session_path.read_bytes())
-            (owners / source.stem).write_text("b")
-            fork = fork_session(source)
-            child = fork_session(fork)
-            self.assertEqual((owners / child.stem).read_text(), "b")
             from lib.fork import resume_hint
-            self.assertIn("Claude B", resume_hint(child.stem))
+            for letter, folder in (("b", "claude-accounts"), ("c", "claude-accounts-more")):
+                owners = Path(state) / folder
+                owners.mkdir(exist_ok=True)
+                (owners / source.stem).write_text(letter)
+                fork = fork_session(source)
+                child = fork_session(fork)
+                self.assertEqual((owners / child.stem).read_text(), letter)
+                self.assertEqual(len(list(Path(state).glob("*/" + child.stem))), 1)
+                self.assertIn("Claude " + letter.upper(), resume_hint(child.stem))
 
     def test_fork_creates_new_file_with_new_session_id(self):
         from lib.fork import fork_session
