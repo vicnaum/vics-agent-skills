@@ -60,7 +60,7 @@
 #   agent-chat key <name> <key...>          send keys/shortcuts: escape (stop current work), enter,
 #                                           ctrl-c, tab, shift-tab, up/down/left/right, ctrl-b/o/r/t/v...
 #                                           e.g. remote slash command: type <n> "/compact" + key <n> enter
-#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account a|b]
+#   agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>]
 #                                           launch a NEW agent: new iTerm window, --tab = tab in your window,
 #                                           --pane = split next to you, --below = split under you,
 #                                           --of <agent|pane-id> = split that pane instead of yours
@@ -990,23 +990,26 @@ CC_HOME="${SESS_CLAUDE_HOME:-$HOME/.claude}"
 CC_HOME="${CC_HOME/#\~/$HOME}"
 SESS_STATE="${SESS_DIR:-$CC_HOME/sess}"
 SESS_STATE="${SESS_STATE/#\~/$HOME}"
-CC_B_HOME=$($JQ -r '.claude_profile_b | strings' "$SESS_STATE/settings.json" 2>/dev/null) || CC_B_HOME=""
-CC_B_HOME="${CC_B_HOME/#\~/$HOME}"
-case "$CC_B_HOME" in /*) ;; *) CC_B_HOME="";; esac
+# Claude accounts: a is CC_HOME, further ones are claude_profile_b, _c ... in sess's settings.
+# CC_ROOTS[i] is the config folder of the account with the letter CC_LETTERS[i].
+CC_ROOTS=("$CC_HOME")
+CC_LETTERS=(a)
 
 cc_global_config() {
   if [ -f "$1/.config.json" ]; then printf '%s\n' "$1/.config.json"
   else printf '%s\n' "$1/.claude.json"; fi
 }
 
-cc_b_root_ok() {
-  [ -n "$CC_B_HOME" ] && [ -d "$CC_B_HOME" ] || return 1
-  local root a part
-  root=$(cd "$CC_B_HOME" && pwd -P) || return 1
+cc_root_ok() { # config folder of a further account
+  [ -d "$1" ] || return 1
+  local root a part other
+  root=$(cd "$1" && pwd -P) || return 1
   a=$(cd "$CC_HOME" && pwd -P 2>/dev/null) || a="$CC_HOME"
-  [ "$root" = "$CC_B_HOME" ] || return 1
-  case "$root/" in "$a/"*) return 1;; esac
-  case "$a/" in "$root/"*) return 1;; esac
+  [ "$root" = "$1" ] || return 1
+  for other in "$a" "${CC_ROOTS[@]}"; do
+    case "$root/" in "$other/"*) return 1;; esac
+    case "$other/" in "$root/"*) return 1;; esac
+  done
   for part in projects history.jsonl; do
     [ ! -L "$root/$part" ] || [ "$root/$part" -ef "$a/$part" ] || return 1
   done
@@ -1016,26 +1019,51 @@ cc_b_root_ok() {
   return 0
 }
 
-cc_b_ready() {
-  cc_b_root_ok || return 1
-  if [ -f "$CC_B_HOME/settings.json" ]; then
+while IFS= read -r line; do
+  root="${line#?}"; root="${root/#\~/$HOME}"
+  case "$root" in /*) ;; *) continue;; esac
+  if cc_root_ok "$root"; then CC_ROOTS+=("$root"); CC_LETTERS+=("${line%"${line#?}"}"); fi
+done < <($JQ -r 'to_entries | sort_by(.key)[] | select((.key | test("^claude_profile_[b-z]$")) and (.value | type == "string"))
+  | .key[-1:] + .value' "$SESS_STATE/settings.json" 2>/dev/null)
+unset line root
+
+cc_root_of() { # letter -> config folder, rc 1 when the account isn't set up
+  local i
+  for i in "${!CC_LETTERS[@]}"; do
+    [ "${CC_LETTERS[$i]}" != "$1" ] || { printf '%s\n' "${CC_ROOTS[$i]}"; return 0; }
+  done
+  return 1
+}
+
+cc_letter_of() { # config folder -> letter
+  local i
+  for i in "${!CC_ROOTS[@]}"; do
+    [ "${CC_ROOTS[$i]}" != "$1" ] || { printf '%s\n' "${CC_LETTERS[$i]}"; return 0; }
+  done
+  return 1
+}
+
+cc_label() { printf 'Claude %s' "$(printf '%s' "$1" | tr a-z A-Z)"; }
+
+cc_ready() { # letter of a further account -> rc 0 when sessions may start there
+  local home
+  home=$(cc_root_of "$1") || return 1
+  if [ -f "$home/settings.json" ]; then
     $JQ -e '((has("apiKeyHelper") or has("awsAuthRefresh") or has("awsCredentialExport") or has("gcpAuthRefresh")) | not)
       and ((.env // {}) | keys | all(test("^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_PLUGIN_|CLAUDE_CONFIG_DIR$)") | not))' \
-      "$CC_B_HOME/settings.json" >/dev/null 2>&1 || {
-      echo "Remove provider, credential or plugin directory overrides from Claude B settings.json." >&2
+      "$home/settings.json" >/dev/null 2>&1 || {
+      echo "Remove provider, credential or plugin directory overrides from $(cc_label "$1") settings.json." >&2
       return 1
     }
   fi
-  $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$CC_B_HOME")" >/dev/null 2>&1
+  $JQ -e '.remoteControlAtStartup == false' "$(cc_global_config "$home")" >/dev/null 2>&1
 }
-
-cc_b_root_ok || CC_B_HOME=""
 
 cc_job_home() {
   local job="$1" sid="${2:-}" root found=""
   [[ "$job" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-  for root in "$CC_HOME" "$CC_B_HOME"; do
-    [ -n "$root" ] && [ -f "$root/jobs/$job/state.json" ] || continue
+  for root in "${CC_ROOTS[@]}"; do
+    [ -f "$root/jobs/$job/state.json" ] || continue
     [ -z "$sid" ] || $JQ -e --arg sid "$sid" '.sessionId == $sid' "$root/jobs/$job/state.json" >/dev/null 2>&1 || continue
     [ -z "$found" ] || return 1
     found="$root"
@@ -1044,8 +1072,8 @@ cc_job_home() {
 }
 
 cc_launch_prefix() {
-  if [ "$1" = "$CC_B_HOME" ] && [ -n "$CC_B_HOME" ]; then
-    printf '/usr/bin/env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_BASE_URL -u ANTHROPIC_PROFILE -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 %s ' "$(sq "CLAUDE_CONFIG_DIR=$CC_B_HOME")"
+  if [ -n "$1" ] && [ "$1" != "$CC_HOME" ] && cc_letter_of "$1" >/dev/null; then
+    printf '/usr/bin/env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_BASE_URL -u ANTHROPIC_PROFILE -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 %s ' "$(sq "CLAUDE_CONFIG_DIR=$1")"
   elif [ -n "$1" ] && [ "$1" != "$HOME/.claude" ]; then
     printf '/usr/bin/env %s ' "$(sq "CLAUDE_CONFIG_DIR=$1")"
   else
@@ -1087,17 +1115,18 @@ else:
 PY_MODE
 }
 
-cc_b_command() {
-  python3 - "$1" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" "$CC_B_HOME" <<'PY_B'
+cc_account_command() { # letter command -> the command with that account's hook settings
+  python3 - "$2" "$SESS_STATE" "$CC_HOME" "$BASE" "$(command -v agent-chat || printf '%s' "$0")" "$(cc_root_of "$1")" "$1" <<'PY_B'
 import json
 from pathlib import Path
 import shlex
 import sys
 argv = shlex.split(sys.argv[1])
-state, home, chat, executable, b_home = sys.argv[2:]
+state, home, chat, executable, own_home, letter = sys.argv[2:]
+name = "Claude " + letter.upper()
 
 if not argv or Path(argv[0]).name != "claude":
-    sys.exit("Claude B requires a direct claude command.")
+    sys.exit(f"{name} requires a direct claude command.")
 switches = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--strict-mcp-config",
             "--safe-mode", "--no-chrome", "--no-session-persistence", "--verbose"}
 single = {"--model", "--fallback-model", "--permission-mode", "--effort", "--agent", "--agents",
@@ -1114,20 +1143,20 @@ while i < len(argv):
     i += 1
     if flag in single and not equals:
         if i >= len(argv) or argv[i].startswith("-"):
-            sys.exit(f"Claude B needs a value for {flag}.")
+            sys.exit(f"{name} needs a value for {flag}.")
         i += 1
     elif flag in multi and not equals:
         while i < len(argv) and not argv[i].startswith("-"):
             i += 1
     elif flag not in single | multi | switches:
-        sys.exit("Claude B worker flags must start a new local session with Remote Control off.")
+        sys.exit(f"{name} worker flags must start a new local session with Remote Control off.")
     if flag not in {"--settings", "-n", "--name"}:
         out.extend(argv[start:i])
 try:
-    settings = json.loads((Path(state) / "hooks-settings-b.json").read_text())
+    settings = json.loads((Path(state) / f"hooks-settings-{letter}.json").read_text())
 except FileNotFoundError:
-    sys.exit("Claude B hooks are missing. Wait for sess to sync settings before launching.")
-user = Path(b_home) / "settings.json"
+    sys.exit(f"{name} hooks are missing. Wait for sess to sync settings before launching.")
+user = Path(own_home) / "settings.json"
 installed = json.loads(user.read_text()).get("hooks", {}) if user.exists() else {}
 def installed_hook(hook, event):
     try:
@@ -1157,9 +1186,9 @@ utc_epoch() { # "Thu Oct 22 04:38:03 2026" (UTC) -> unix seconds
 # for a LIVE record; rc 1 when there is none or the pid now belongs to another process
 cc_record() {
   if [ "$#" = 1 ]; then
-    cc_record "$1" "$CC_HOME" && return 0
-    [ -n "$CC_B_HOME" ] && cc_record "$1" "$CC_B_HOME"
-    return
+    local home
+    for home in "${CC_ROOTS[@]}"; do cc_record "$1" "$home" && return 0; done
+    return 1
   fi
   local f="${2:-$CC_HOME}/sessions/$1.json" row pid sid kind job st wf sock cwd started birth
   [ -f "$f" ] || return 1
@@ -1180,8 +1209,7 @@ cc_field() { # record field-number (1 pid, 2 session, 3 kind, 4 job, 5 status, 6
 cc_holders() {
   local f rec root
   [ -n "${1:-}" ] || return 1
-  for root in "$CC_HOME" "$CC_B_HOME"; do
-    [ -n "$root" ] || continue
+  for root in "${CC_ROOTS[@]}"; do
     while IFS= read -r f; do
       rec=$(cc_record "$(basename "$f" .json)" "$root") || continue
       [ "$(cc_field "$rec" 2)" = "$1" ] && printf '%s\n' "$rec"
@@ -1390,12 +1418,11 @@ cc_fork_source() {
 cc_transcript() { # sid [reported path]
   local sid="$1" path="${2:-}" root match
   local matches=()
-  for root in "$CC_HOME" "$CC_B_HOME"; do
-    [ -n "$root" ] || continue
+  for root in "${CC_ROOTS[@]}"; do
     case "$path" in
       "$root"/projects/*/"$sid.jsonl") [ ! -f "$path" ] || { printf '%s\n' "$path"; return; };;
     esac
-    if [ "$root" = "$CC_B_HOME" ] && [ -L "$root/projects" ]; then continue; fi
+    if [ "$root" != "$CC_HOME" ] && [ -L "$root/projects" ]; then continue; fi
     for match in "$root"/projects/*/"$sid.jsonl"; do
       [ ! -f "$match" ] || matches+=("$match")
     done
@@ -2638,7 +2665,7 @@ publish_spawn() { # <spawn-record JSON> <actual child session-id> <actual CLI>
   if [ "$3" = claude ] && [[ "$sid" =~ ^[a-f0-9-]{36}$ ]]; then
     local owner="$SESS_STATE/claude-accounts/$sid"
     mkdir -p "$SESS_STATE/claude-accounts" || return 1
-    $JQ -er '.account // "a" | select(. == "a" or . == "b")' <<< "$1" > "$owner.tmp.$$" || return 1
+    $JQ -er '.account // "a" | select(type == "string" and test("^[a-z]$"))' <<< "$1" > "$owner.tmp.$$" || return 1
     mv "$owner.tmp.$$" "$owner" || return 1
   fi
   mkdir -p "$BASE/spawns" &&
@@ -2669,7 +2696,7 @@ claim_spawn() {
   return "$rc"
 }
 
-cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account a|b]
+cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|--pane|--below|--bg] [--of <agent|pane>] [--tmux] [--no-trust] [--account <letter>]
   local name="" dir="$PWD" cmd="" task="" force_tmux=0 place="window" split="vertical" of="" pretrust=1 role="auto" spawn_account=a explicit_account=0 spawn_root=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2688,14 +2715,14 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
       --tmux) force_tmux=1; shift;;
       --no-trust) pretrust=0; shift;;
       --account)
-        case "${2:-}" in a|b) spawn_account="$2"; explicit_account=1;; *) die "spawn: --account needs a or b";; esac
+        case "${2:-}" in [abcdefghijklmnopqrstuvwxyz]) spawn_account="$2"; explicit_account=1;; *) die "spawn: --account needs the letter of an account, for example b";; esac
         shift 2;;
       -h|--help) sub_help spawn; return 0;;
       -*) die "spawn: unknown arg '$1' (see: agent-chat spawn --help)";;
       *) [ -n "$name" ] && die "spawn: one name only"; name="$1"; shift;;
     esac
   done
-  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust] [--account a|b]'
+  [ -n "$name" ] || die 'usage: agent-chat spawn <name> [--worker] [--dir <path>] [--prompt "task"] [--cmd "claude ..."|--codex] [--tab|--pane|--below|--bg] [--of <agent|pane-id>] [--tmux] [--no-trust] [--account <letter>]'
   printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || die "invalid agent name '$name'"
   [ -d "$dir" ] || die "no such directory: $dir"
   [ "$place" != bg ] || [ "$force_tmux" = 0 ] || die "spawn: --bg and --tmux are different placements — pick one"
@@ -2706,7 +2733,7 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
 
   local cmd_given=0
   [ -n "$cmd" ] && cmd_given=1
-  if [ -z "$cmd" ] && [ "$spawn_account" = b ]; then cmd=claude; fi
+  if [ -z "$cmd" ] && [ "$spawn_account" != a ]; then cmd=claude; fi
   if [ -z "$cmd" ]; then
     cmd=$(spawner_cmd)
     if [ "$explicit_account" = 1 ] && [ "$(cli_of_cmd "$cmd")" != claude ]; then
@@ -2722,12 +2749,12 @@ cmd_spawn() { # <name> [--dir d] [--cmd "claude ..."] [--prompt "task"] [--tab|-
     cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "spawn: invalid Claude command"
   fi
   if [ "$cli" = claude ] && [ "$CC_HOME" != "$HOME/.claude" ]; then spawn_root="$CC_HOME"; fi
-  if [ "$spawn_account" = b ]; then
-    cc_b_ready || die "spawn: Claude B needs a separate config in sess settings with Remote Control off"
-    spawn_root="$CC_B_HOME"
-    cmd=$(cc_b_command "$cmd") || die "spawn: invalid Claude B launch options"
+  if [ "$spawn_account" != a ]; then
+    cc_ready "$spawn_account" || die "spawn: $(cc_label "$spawn_account") needs a separate config in sess settings with Remote Control off"
+    spawn_root=$(cc_root_of "$spawn_account")
+    cmd=$(cc_account_command "$spawn_account" "$cmd") || die "spawn: invalid $(cc_label "$spawn_account") launch options"
   fi
-  if [ "$cli" = claude ] && { [ -n "$spawn_root" ] || [ -n "$CC_B_HOME" ] || [ -n "${CLAUDE_CONFIG_DIR:-}" ]; }; then
+  if [ "$cli" = claude ] && { [ -n "$spawn_root" ] || [ "${#CC_ROOTS[@]}" -gt 1 ] || [ -n "${CLAUDE_CONFIG_DIR:-}" ]; }; then
     cmd="$(cc_launch_prefix "$spawn_root")$cmd"
   fi
 
@@ -3122,17 +3149,14 @@ cmd_respawn() ( # <name> [--prompt "task"] [--cmd "codex ..."] [--report-to <nam
   # 3. build + validate the launch line BEFORE anything is killed
   if [ "$cli" = claude ]; then
     cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "respawn: invalid Claude command"
-    local config_root
+    local config_root letter
     config_root=$(cc_field "$(cc_holder "$sid")" 9)
-    if [ -z "$config_root" ] && [ "$(spawn_account_of "$sid")" = b ]; then
-      [ -n "$CC_B_HOME" ] || die "respawn: Claude B is unavailable"
-      config_root="$CC_B_HOME"
-    fi
-    if [ -n "$CC_B_HOME" ] && [ "$config_root" = "$CC_B_HOME" ]; then
-      cc_b_ready || die "respawn: Claude B needs Remote Control off"
-      cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"
-    else
-      config_root="$CC_HOME"
+    if [ -n "$config_root" ]; then letter=$(cc_letter_of "$config_root"); else letter=$(spawn_account_of "$sid"); fi
+    letter="${letter:-a}"
+    config_root=$(cc_root_of "$letter") || die "respawn: $(cc_label "$letter") is unavailable"
+    if [ "$letter" != a ]; then
+      cc_ready "$letter" || die "respawn: $(cc_label "$letter") needs Remote Control off"
+      cmd=$(cc_account_command "$letter" "$cmd") || die "respawn: invalid $(cc_label "$letter") launch options"
     fi
     cmd="$(cc_launch_prefix "$config_root")$cmd"
   fi
@@ -3231,9 +3255,11 @@ respawn_bg() {
   fi
   if [ "$cmd_given" = 0 ]; then flags=$(job_flags "$job"); cmd="claude${flags:+ $flags}"; fi
   cmd=$(cc_spawn_permissions "$cmd" "$cmd_given") || die "respawn: invalid Claude command"
-  if [ "$root" = "$CC_B_HOME" ]; then
-    cc_b_ready || die "respawn: Claude B needs Remote Control off"
-    cmd=$(cc_b_command "$cmd") || die "respawn: invalid Claude B launch options"
+  local letter
+  letter=$(cc_letter_of "$root") || die "respawn: unknown Claude account for $root"
+  if [ "$letter" != a ]; then
+    cc_ready "$letter" || die "respawn: $(cc_label "$letter") needs Remote Control off"
+    cmd=$(cc_account_command "$letter" "$cmd") || die "respawn: invalid $(cc_label "$letter") launch options"
   fi
   launch="$(cc_launch_prefix "$root")$cmd --bg -n $(sq "$name") $(sq "$kickoff")"
   printf '%s' "$launch" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || die "respawn: launch line is not valid UTF-8 — nothing was touched"

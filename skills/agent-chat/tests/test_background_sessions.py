@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 import unittest
 
@@ -130,6 +131,57 @@ class NoTerminalTest(BackgroundCase):
                        'cmd_watch peer --interval 0 --respawn\n')
         self.assertIn('STOPPED', r.stdout)
         self.assertEqual(self.trace.read_text(), '')
+
+
+class ThirdAccountTest(BackgroundCase):
+    """An idle worker of a further account: its records are in that account's folder, only its settings name it."""
+    def setUp(self):
+        super().setUp()
+        self.c = (self.home/'claude-c').resolve()
+        os.rename(self.home/'.claude/sessions', self.home/'gone')
+        os.rename(self.home/'.claude/jobs', self.home/'gone-jobs')
+        (self.c/'sessions').mkdir(parents=True)
+        os.rename(self.home/'gone-jobs', self.c/'jobs')
+        (self.home/'claude-b').mkdir()
+        (self.home/'.claude/sess').mkdir(parents=True, exist_ok=True)
+        (self.home/'.claude/sess/settings.json').write_text(json.dumps(
+            {'claude_profile_b': str((self.home/'claude-b').resolve()), 'claude_profile_c': str(self.c)}))
+
+    def record_c(self, **over):
+        rec = json.loads((self.home/'gone'/f'{self.pid}.json').read_text())
+        (self.c/'sessions'/f'{self.pid}.json').write_text(json.dumps({**rec, **over}))
+
+    def test_an_idle_worker_is_found_and_woken(self):
+        import socket
+        sock = Path('/tmp')/f'accn-{os.getpid()}'; sock.mkdir(); self.addCleanup(sock.rmdir)
+        path = sock/f'{self.pid}.sock'
+        srv = socket.socket(socket.AF_UNIX); srv.bind(str(path)); srv.listen(1); srv.settimeout(20)
+        self.addCleanup(path.unlink); self.addCleanup(srv.close)
+        self.record_c(messagingSocketPath=str(path), status='idle')
+        got = []
+        reader = threading.Thread(target=lambda: got.append(srv.accept()[0].recv(65536).decode()), daemon=True)
+        reader.start()
+        wake = self.reg('bg', JOB) + 'cmd_nudge peer "wake up"\n'
+        # It skips permission questions: only an explicit accept in its own account's settings lets a message in.
+        (self.home/'.claude/settings.json').write_text('{"crossSessionInbound": "accept"}')
+        self.assertIn("won't take a message", self.shell(wake).stderr)
+        (self.c/'settings.json').write_text('{"crossSessionInbound": "accept"}')
+        r = self.shell(self.reg('bg', JOB) + 'agent_state peer\ncc_inbox peer\ncc_field "$(cc_holder "$TID")" 9\necho\n')
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].startswith('idle\t'), r.stdout + r.stderr)
+        self.assertEqual(lines[1:3], [str(path), str(self.c)])
+        r = self.shell(wake)
+        self.assertEqual(r.stdout.strip(), 'ok (inbox)', r.stderr)
+        reader.join(20)
+        self.assertIn('wake up', got[0])
+
+    def test_job_flags_and_stop_use_its_own_folder(self):
+        self.record_c()
+        r = self.shell(f'cc_job_home {JOB} "$TID"\njob_flags {JOB}\ncc_launch_prefix "$(cc_job_home {JOB})"\n')
+        self.assertEqual(r.stdout.splitlines()[0], str(self.c), r.stderr)
+        self.assertIn('--permission-mode', r.stdout)
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.c}", r.stdout)
+        self.assertIn('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1', r.stdout)
 
 
 class LaunchTest(BackgroundCase):

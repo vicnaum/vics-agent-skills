@@ -84,29 +84,35 @@ class WorkerKickoffContract(unittest.TestCase):
 
 
 class AccountBSpawn(SpawnCase):
+    letter = "b"
+
     def setUp(self):
         super().setUp()
         self.a = self.home / ".claude"
-        self.b = self.home / "claude B"
+        self.b = self.home / f"claude {self.letter.upper()}"
         (self.a / "sess").mkdir(parents=True)
         (self.b / "jobs" / "testjob").mkdir(parents=True)
-        (self.a / "sess/hooks-settings-b.json").write_text(json.dumps({"statusLine": {"command": "status"}}))
-        (self.a / "sess/settings.json").write_text(json.dumps({"claude_profile_b": str(self.b.resolve())}))
+        (self.a / f"sess/hooks-settings-{self.letter}.json").write_text(json.dumps({"statusLine": {"command": "status"}}))
+        (self.a / "sess/settings.json").write_text(json.dumps(
+            {**self.others(), f"claude_profile_{self.letter}": str(self.b.resolve())}))
         (self.b / ".claude.json").write_text(json.dumps({"remoteControlAtStartup": False}))
         (self.b / "jobs/testjob/state.json").write_text(json.dumps({"sessionId": PEER}))
         self.env["CODEX_THREAD_ID"] = OLD
 
+    def others(self):
+        return {}
+
     def test_mirrored_hooks_are_not_appended_to_inline_settings(self):
         (self.b / "settings.json").write_text(json.dumps({"hooks": {
             "Stop": [{"hooks": [{"command": "~/.claude/agent-chat/agent-chat hook Stop"}]}]}}))
-        result = self.shell("cc_b_command claude")
+        result = self.shell(f"cc_account_command {self.letter} claude")
         self.assertEqual(result.returncode, 0, result.stderr)
         inline = json.loads(shlex.split(result.stdout)[-1])
         self.assertNotIn("Stop", inline["hooks"])
         self.assertIn("SessionStart", inline["hooks"])
         self.assertIn("statusLine", inline)
-        (self.a / "sess/hooks-settings-b.json").unlink()
-        self.assertNotEqual(self.shell("cc_b_command claude").returncode, 0)
+        (self.a / f"sess/hooks-settings-{self.letter}.json").unlink()
+        self.assertNotEqual(self.shell(f"cc_account_command {self.letter} claude").returncode, 0)
 
     def test_permission_defaults(self):
         for command, explicit, expected in (
@@ -127,8 +133,8 @@ class AccountBSpawn(SpawnCase):
         (self.b / "history.jsonl").symlink_to(self.a / "history.jsonl")
         result = self.shell(r'''
 bg_launch() { printf '%s\n' "$2" > "$TRACE"; echo testjob; }
-cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --model haiku"
-''')
+cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account LETTER --cmd "claude --model haiku"
+'''.replace("LETTER", self.letter))
         self.assertEqual(result.returncode, 0, result.stderr)
         command = self.trace.read_text()
         self.assertIn(f"CLAUDE_CONFIG_DIR={self.b.resolve()}", command)
@@ -136,9 +142,9 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
         self.assertIn("--dangerously-skip-permissions", command)
         self.assertIn("--settings", command)
         self.assertNotIn("--remote-control", command)
-        self.assertEqual((self.a / "sess/claude-accounts" / PEER).read_text().strip(), "b")
+        self.assertEqual((self.a / "sess/claude-accounts" / PEER).read_text().strip(), self.letter)
         record = json.loads((self.home / "chat" / "spawns" / f"{PEER}.json").read_text())
-        self.assertEqual((record["account"], record["role"], record["spawned_by"]["session_id"]), ("b", "worker", OLD))
+        self.assertEqual((record["account"], record["role"], record["spawned_by"]["session_id"]), (self.letter, "worker", OLD))
         self.assertFalse((self.home / ".claude.json").exists())
         config = json.loads((self.b / ".claude.json").read_text())
         self.assertIs(config["remoteControlAtStartup"], False)
@@ -146,11 +152,11 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
 
     def test_refuses_stale_a_provider_settings(self):
         (self.b / "settings.json").write_text('{"env":{"ANTHROPIC_API_KEY":"old"}}')
-        result = self.shell('cc_b_ready')
+        result = self.shell(f'cc_ready {self.letter}')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Remove provider", result.stderr)
         (self.b / "settings.json").write_text('{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}}')
-        self.assertEqual(self.shell("cc_b_ready").returncode, 0)
+        self.assertEqual(self.shell(f"cc_ready {self.letter}").returncode, 0)
 
     def test_rejects_remote_control_options_before_launch(self):
         for command in ("claude --remote-control", "claude remote-control", "claude --resume fixture"):
@@ -158,11 +164,38 @@ cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "claude --m
                 self.env["CLAUDE_COMMAND"] = command
                 result = self.shell(r'''
 bg_launch() { echo 'UNEXPECTED Claude launch' >> "$TRACE"; return 1; }
-cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account b --cmd "$CLAUDE_COMMAND"
-''')
+cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account LETTER --cmd "$CLAUDE_COMMAND"
+'''.replace("LETTER", self.letter))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Remote Control off", result.stderr)
         self.assertFalse((self.home / ".claude.json").exists())
+
+    def test_an_account_that_is_not_set_up_is_refused(self):
+        for letter in ("e", "ab", "B", ""):
+            with self.subTest(letter):
+                result = self.shell(f'''
+bg_launch() {{ echo UNEXPECTED >> "$TRACE"; return 1; }}
+cmd_spawn scratch-peer --dir "$WORK" --worker --bg --account "{letter}"
+''')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Claude E needs a separate config" if letter == "e" else "letter of an account", result.stderr)
+        self.assertNotIn("UNEXPECTED", self.trace.read_text() if self.trace.exists() else "")
+
+
+class AccountCSpawn(AccountBSpawn):
+    """The same for a third account, with a working B and a broken D beside it."""
+    letter = "c"
+
+    def others(self):
+        b = self.home / "claude B"
+        b.mkdir()
+        (b / ".claude.json").write_text(json.dumps({"remoteControlAtStartup": False}))
+        return {"claude_profile_b": str(b.resolve()), "claude_profile_d": "relative", "claude_profile_c_mirror": False}
+
+    def test_letters_and_folders(self):
+        result = self.shell('for l in "${CC_LETTERS[@]}"; do echo "$l $(cc_root_of $l) $(cc_letter_of "$(cc_root_of $l)")"; done')
+        self.assertEqual(result.stdout.splitlines(), [
+            f"a {self.a} a", f"b {(self.home / 'claude B').resolve()} b", f"c {self.b.resolve()} c"])
 
 
 class TrustClaude(SpawnCase):

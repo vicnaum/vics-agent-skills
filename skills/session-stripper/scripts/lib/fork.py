@@ -138,7 +138,7 @@ def _inherit_account(src, child):
         spec = importlib.util.spec_from_file_location("strip_keepalive", helper)
         ka = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ka)
-        for label, root in zip("ab", ka.claude_roots()):
+        for label, root in ka.claude_accounts().items():
             for path in (root / "sessions").glob("*.json"):
                 row = ka.read_json(path, {})
                 if isinstance(row, dict) and row.get("sessionId") == src.stem and ka.session_record(str(path)):
@@ -153,11 +153,13 @@ def _inherit_account(src, child):
         else:
             if not (state / "settings.json").is_file():
                 return
-            extra = json.loads((state / "settings.json").read_text()).get("claude_profile_b")
-            if not extra or not src.resolve().is_relative_to((Path(extra).expanduser() / "projects").resolve()):
+            settings = json.loads((state / "settings.json").read_text())
+            account = next((key[-1] for key, extra in sorted(settings.items())
+                            if re.fullmatch(r"claude_profile_[b-z]", key) and isinstance(extra, str) and extra
+                            and src.resolve().is_relative_to((Path(extra).expanduser() / "projects").resolve())), None)
+            if not account:
                 return
-            account = "b"
-    if account not in ("a", "b"):
+    if not re.fullmatch(r"[a-z]", account):
         raise ValueError("Invalid saved Claude account.")
     owners.mkdir(exist_ok=True)
     for key in (src.stem, child) if live else (child,):
@@ -335,8 +337,9 @@ def resume_hint(sid, *, owner_sid=None):
     state = Path(os.environ.get("SESS_DIR") or home / "sess").expanduser()
     if re.fullmatch(r"[a-f0-9-]{36}", sid):
         try:
-            if (state / "claude-accounts" / (owner_sid or sid)).read_text().strip() == "b":
-                return f"open {sid} in sess on Claude B"
+            account = (state / "claude-accounts" / (owner_sid or sid)).read_text().strip()
+            if account != "a":
+                return f"open {sid} in sess on Claude {account.upper()}"
         except FileNotFoundError:
             pass
     return f"claude -r {sid}"

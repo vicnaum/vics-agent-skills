@@ -318,25 +318,36 @@ def session_record(path):
     return r
 
 
-def claude_roots(home=None):
+def claude_accounts(home=None):
+    """letter -> config folder. "a" is Claude's usual one; sess's settings name the others (claude_profile_b, _c ...)."""
     a = Path(home or CC).absolute()
     state = Path(os.environ.get("SESS_DIR") or a / "sess").expanduser()
     settings = read_json(state / "settings.json", {})
-    extra = settings.get("claude_profile_b") if isinstance(settings, dict) else None
-    if isinstance(extra, str) and extra and not any(c in extra for c in "\0\r\n"):
+    found = {"a": a}
+    for key in sorted(settings) if isinstance(settings, dict) else ():
+        extra = settings[key]
+        if (not re.fullmatch(r"claude_profile_[b-z]", key) or not isinstance(extra, str) or not extra
+                or any(c in extra for c in "\0\r\n")):
+            continue
         b = Path(extra).expanduser()
-        if (b.is_absolute() and b == b.resolve() and b != a.resolve() and not b.is_relative_to(a.resolve())
-                and not a.resolve().is_relative_to(b) and not any((b / name).is_symlink() for name in
-                ("sessions", "jobs", "daemon", ".claude.json", ".config.json", "settings.json"))
+        if (b.is_absolute() and b == b.resolve()
+                and not any(b.is_relative_to(other.resolve()) or other.resolve().is_relative_to(b) for other in found.values())
+                and not any((b / name).is_symlink() for name in
+                            ("sessions", "jobs", "daemon", ".claude.json", ".config.json", "settings.json"))
                 and all(not (b / name).is_symlink() or (b / name).resolve() == (a / name).resolve()
                         for name in ("projects", "history.jsonl"))):
-            return a, b
-    return (a,)
+            found[key[-1]] = b
+    return found
+
+
+def claude_roots(home=None):
+    return tuple(claude_accounts(home).values())
 
 
 def transcript_roots():
-    roots = claude_roots()
-    return roots[:1] if len(roots) == 2 and (roots[1] / "projects").is_symlink() else roots
+    """Each projects folder once: an account that links the first one's adds nothing."""
+    first, *others = claude_roots()
+    return (first, *(root for root in others if not (root / "projects").is_symlink()))
 
 
 def live_sessions(claude_home=None):

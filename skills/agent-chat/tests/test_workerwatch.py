@@ -10,7 +10,7 @@ from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workerwatch as watch
@@ -356,6 +356,15 @@ class WorkerWatchTest(unittest.TestCase):
         with patch.object(watch.subprocess, "run", return_value=CompletedProcess([], 0, "", "")) as run:
             watch.stop_claude_job("job-child", b)
             self.assertEqual(run.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(b))
+
+    def test_each_account_is_named_by_its_letter(self):
+        b, c = (self.claude.parent.resolve() / name for name in ("b", "c"))
+        self.put(self.claude / "sess/settings.json", {"claude_profile_c": str(c), "claude_profile_b": str(b)})
+        sessions = watch.Sessions(self.claude)
+        self.assertEqual(list(sessions.roots), [self.claude, b, c])
+        monitor = Mock(sessions=sessions)
+        for home, letter in ((self.claude, "a"), (b, "b"), (c, "c"), (None, None)):
+            self.assertEqual(watch.Watchdog.letter(monitor, Mock(home=home)), letter)
 
     def test_claude_retirement_uses_resumable_stop_command(self):
         result = CompletedProcess([], 0, 'stopped', '')

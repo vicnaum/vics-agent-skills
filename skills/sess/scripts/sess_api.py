@@ -47,9 +47,9 @@ def prices(model):
 
 
 def live_sessions():
-    for root_index, root in enumerate(_ka.claude_roots()):
+    for account, root in _ka.claude_accounts().items():
         for rec in _ka.live_sessions(root):
-            yield {**rec, "account": "b" if root_index else "a"}
+            yield {**rec, "account": account}
 
 
 def agent_registry():

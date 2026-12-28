@@ -761,6 +761,11 @@ class Watchdog:
                 found.add(actor)
         return found
 
+    def letter(self, live):
+        """The Claude account that holds this session, None when its folder isn't known."""
+        return next((letter for letter, root in keepalive.claude_accounts(self.sessions.home).items()
+                     if live.home and root == Path(live.home)), None)
+
     def write_card(self, reg, spawn, parent, live, born):
         """What the stopped worker leaves behind (see workercard). A failure here must not undo the stop."""
         path = self.base / "cards" / (reg["session_id"] + ".json")
@@ -771,8 +776,7 @@ class Watchdog:
             found = workercard.reports(lambda room: json_lines(self.base / "rooms" / (room + ".jsonl")),
                                        parent_rooms(to), to.get("home_room"), reg["name"], to["name"],
                                        born, epoch)
-            other = live.home and live.home != self.sessions.home
-            account = spawn.get("account") or ("b" if other else "a") if reg.get("cli") != "codex" else None
+            account = spawn.get("account") or self.letter(live) or "a" if reg.get("cli") != "codex" else None
             card = workercard.build(reg=reg, spawn=spawn, parent=to, path=live.path, account=account,
                                     stopped=datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
                                     reports=found, earlier=object_at(path))
@@ -786,7 +790,8 @@ class Watchdog:
             raise RuntimeError("parent has no writable home room")
         hint = (f"claude attach {live.job_id}" if reg.get("cli") != "codex"
                 else f"codex resume {reg['session_id']}")
-        resume = "resume from sess on B" if live.home and live.home != self.sessions.home else f"resume from sess, or `{hint}`"
+        letter = self.letter(live)
+        resume = f"resume from sess on {letter.upper()}" if letter not in (None, "a") else f"resume from sess, or `{hint}`"
         message = f"watchdog: retired idle worker {reg['name']} after {hours}h ({resume})"
         marker = json.dumps([reg["session_id"], parent["session_id"], "retired"], separators=(",", ":"))
         path = self.base / "rooms" / (room + ".jsonl")

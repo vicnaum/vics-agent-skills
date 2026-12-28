@@ -276,8 +276,8 @@ def park_after_own_notes(sid, path, rec):
 
 def park_resume_hint(fork, bg, cwd, name):
     owner = Path(SESS_DIR) / "claude-accounts" / fork
-    if owner.exists() and owner.read_text().strip() != "a":
-        return f"open {fork} in sess on Claude B"
+    if owner.exists() and (account := owner.read_text().strip()) != "a":
+        return f"open {fork} in sess on Claude {account.upper()}"
     how = f"claude --bg --resume {fork}" if bg else f"claude -r {fork}"
     mode = park_permission(SESS_DIR, fork)
     how += " --dangerously-skip-permissions" if mode == "bypassPermissions" else " --permission-mode " + shlex.quote(mode)

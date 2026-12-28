@@ -46,11 +46,12 @@ The web app uses `scripts/sess_api.py` (API version 1) for the skills integratio
 
 ## Claude accounts
 
-New Claude sessions use A by default. Choose B in New when the user requests it, or when A's weekly
-usage is near its limit and B has room. Check both meters at the bottom of the sidebar. For a worker,
-pass `--account b` to `agent-chat spawn --worker --bg`. The B badge identifies the session's account.
-Worker placement follows the lead that started it. Resume or attach an existing session on its own
-account. B uses its separate Claude config directory with Remote Control off.
+Each Claude subscription has a letter: A is the usual one, B, C and so on are set up in Settings. New Claude
+sessions use A by default. Choose another one in New when the user requests it, or when A's weekly usage is
+near its limit and the other has room. Check the meters at the bottom of the sidebar. For a worker, pass
+`--account b` (or `c`, ...) to `agent-chat spawn --worker --bg`. The badge shows the letter of the session's
+account. Worker placement follows the lead that started it. Resume or attach an existing session on its own
+account. Every account but A uses its separate Claude config directory with Remote Control off.
 
 ## States per branch
 - **active**: the default. The user will be back soon. The keepalive treats it normally.

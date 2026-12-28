@@ -43,6 +43,27 @@ class ProfileStopTest(unittest.TestCase):
                 self.assertIn("--permission-mode plan", sess.park_resume_hint("child", bg, "/tmp", "name"))
 
 
+class AccountsTest(unittest.TestCase):
+    def test_every_account_is_listed_with_its_letter(self):
+        import json
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        a, b, c, d = (root / name for name in "abcd")
+        for home in (a, b, c, d):
+            (home / "projects").mkdir(parents=True)
+        (b / "projects").rmdir()
+        (b / "projects").symlink_to(a / "projects")
+        (d / "sessions").symlink_to(a)              # not a separate account: left out
+        (a / "sess").mkdir()
+        (a / "sess/settings.json").write_text(json.dumps({
+            "claude_profile_d": str(d), "claude_profile_c": str(c), "claude_profile_b": str(b), "claude_profile_b_mirror": True}))
+        with patch.object(api._ka, "CC", str(a)), patch.dict(os.environ, {"SESS_DIR": str(a / "sess")}), \
+                patch.object(api._ka, "live_sessions", side_effect=lambda home: [{"sessionId": home.name}]):
+            self.assertEqual(api._ka.claude_accounts(), {"a": a, "b": b, "c": c})
+            self.assertEqual(api._ka.transcript_roots(), (a, c))
+            self.assertEqual([(r["sessionId"], r["account"]) for r in api.live_sessions()],
+                             [("a", "a"), ("b", "b"), ("c", "c")])
+
+
 class DiscoveryTest(unittest.TestCase):
     def test_listing_changes_and_duplicate_winner(self):
         import sess_branches as branches
