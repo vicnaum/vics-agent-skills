@@ -118,7 +118,9 @@ def park(args):
     return cmd_park(args)
 
 
-def _stripper(command, path, *flags, timeout=300):
+def _stripper(command, path, *flags, timeout=1200):
+    # Generous on purpose: on an overloaded Mac a 90 MB conversation once needed more than 5 minutes, after its session
+    # had already been stopped for the slim.
     try:
         result = subprocess.run([sys.executable, str(_STRIPPER), command, str(path), *flags, "--json"],
                                 capture_output=True, text=True, timeout=timeout)
